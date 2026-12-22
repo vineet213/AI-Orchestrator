@@ -1,4 +1,4 @@
-# 🤖 AI-Orchestrator
+# AI-Orchestrator
 
 A small Python CLI that turns a plain-English coding task into a plan, then hands that plan to a coding agent. A local LLM running on [Ollama](https://ollama.com/) does the planning, and [OpenCode](https://opencode.ai/) does the work.
 
