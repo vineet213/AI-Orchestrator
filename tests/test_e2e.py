@@ -40,7 +40,9 @@ DIV = '\n\ndef divide(a, b):\n    if b == 0:\n        raise ValueError("b is 0")
 
 
 def git(repo: Path, *args: str) -> str:
-    done = subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True, encoding="utf-8")
+    done = subprocess.run(
+        ["git", *args], check=False, cwd=repo, capture_output=True, text=True, encoding="utf-8"
+    )
     assert done.returncode == 0, done.stderr
     return done.stdout.strip()
 
@@ -92,6 +94,7 @@ def environment(repo: Path, url: str) -> dict[str, str]:
 def cli(repo: Path, url: str, *args: str, timeout: int = 120) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [sys.executable, "-m", "orchestrator", *args],
+        check=False,
         cwd=repo,
         env=environment(repo, url),
         capture_output=True,
