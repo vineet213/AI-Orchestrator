@@ -96,7 +96,7 @@ class Run:
         return asdict(self)
 
     @classmethod
-    def from_dict(cls, data: dict[str, Any]) -> "Run":
+    def from_dict(cls, data: dict[str, Any]) -> Run:
         data = dict(data)
         data["status"] = RunStatus(data["status"])
         data["baseline"] = [CheckResult(**c) for c in data.get("baseline", [])]
