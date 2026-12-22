@@ -1,0 +1,30 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "ai-orchestrator-cli"
+description = "Plan, build, check and commit coding tasks with local models."
+readme = "README.md"
+requires-python = ">=3.10"
+dynamic = ["version"]
+authors = [{ name = "Vineet Singh" }]
+dependencies = ["typer>=0.12", "rich>=13.7", "httpx>=0.27", "pyyaml>=6.0"]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+orchestrator = "orchestrator.cli:main"
+
+[tool.hatch.version]
+path = "orchestrator/__init__.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["orchestrator"]
+
+[tool.ruff]
+line-length = 110
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

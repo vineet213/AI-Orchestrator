@@ -5,3 +5,8 @@ cache/
 logs/
 .vscode/
 .env
+.orchestrator/
+.pytest_cache/
+.ruff_cache/
+dist/
+*.egg-info/
