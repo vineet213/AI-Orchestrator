@@ -165,6 +165,7 @@ def test_truncation_keeps_every_name(repo, ws):
 
 
 def test_commit(repo, ws):
+    ws.create_branch(RUN)
     hook = write(repo, ".git/hooks/post-commit", "#!/bin/sh\ntouch hooked\n")
     hook.chmod(0o755)
     write(repo, ".orchestrator/run.json", "{}")
@@ -173,6 +174,124 @@ def test_commit(repo, ws):
     assert first == ws.head() and not (repo / "hooked").exists()
     assert sh(repo, "show", "--name-only", "--format=%s").split() == ["#1", "add", "n", "n.txt"]
     assert "nothing to commit" in error(lambda: ws.commit("again")).message
+
+
+def test_commit_refuses_other_branches(repo, ws):
+    before = ws.head()
+    write(repo, "n.txt")
+    assert "main" in error(lambda: ws.commit("n")).message
+    assert ws.head() == before and ws.changed_files() == ["n.txt"]
+
+
+def committed(repo) -> list[str]:
+    return sh(repo, "show", "--name-only", "--no-renames", "--format=", "-z").strip("\0").split("\0")
+
+
+def test_commit_only_the_given_paths(repo, ws):
+    ws.create_branch(RUN)
+    write(repo, "mine.txt")
+    sh(repo, "add", "mine.txt")
+    (repo / "a.txt").rename(repo / "b [1].txt")
+    write(repo, ".gitignore", "")
+    ws.commit("rename", ["a.txt", "b [1].txt", "never-existed.txt"])
+    assert sorted(committed(repo)) == ["a.txt", "b [1].txt"]
+    assert ws.changed_files() == [".gitignore", "mine.txt"]
+
+
+@pytest.mark.parametrize("everything", [True, False])
+def test_secrets_are_not_committed_or_shown(repo, ws, everything):
+    ws.create_branch(RUN)
+    write(repo, "n.txt")
+    write(repo, "deploy.pem", "PRIVATE")
+    paths = None if everything else ["n.txt", "deploy.pem"]
+    assert "PRIVATE" not in ws.diff(paths=paths) and "n.txt" in ws.diff(paths=paths)
+    ws.commit("n", paths)
+    assert committed(repo) == ["n.txt"] and ws.changed_files() == ["deploy.pem"]
+
+
+def test_diff_of_some_paths(repo, ws):
+    write(repo, "n.txt")
+    write(repo, "mine.txt")
+    assert "mine.txt" not in ws.diff(paths=["n.txt"])
+
+
+def test_file_replaced_by_folder_does_not_sweep_in_others(repo, ws):
+    ws.create_branch(RUN)
+    (repo / "a.txt").unlink()
+    write(repo, "a.txt/mine.txt")
+    ws.commit("gone", ["a.txt"])
+    assert committed(repo) == ["a.txt"] and ws.changed_files() == ["a.txt/mine.txt"]
+
+
+def test_remembered_ignored_file_that_became_tracked_counts(repo, ws):
+    write(repo, ".gitignore", "local.cfg\n")
+    sh(repo, "commit", "-qam", "ignore")
+    write(repo, "local.cfg")
+    ws.create_branch(RUN)
+    sh(repo, "add", "-f", "local.cfg")
+    sh(repo, "commit", "-qm", "track it")
+    write(repo, "local.cfg", "edited\n")
+    assert ws.changed_files() == ["local.cfg"] and not ws.is_clean()
+    assert "+edited" in ws.diff()
+    ws.commit("edit", ["local.cfg"])
+    assert ws.is_clean()
+
+
+def test_snapshot_sees_edits_to_a_file_that_was_already_changed(repo, ws):
+    write(repo, "a.txt", "1\n")
+    write(repo, "n.txt")
+    first = ws.snapshot()
+    write(repo, "a.txt", "2\n")
+    second = ws.snapshot()
+    assert first["n.txt"] == second["n.txt"] and first["a.txt"] != second["a.txt"]
+    (repo / "a.txt").unlink()
+    assert ws.snapshot()["a.txt"] == "deleted"
+
+
+def test_stash_then_reset_then_restore(repo, ws):
+    write(repo, ".env", "SECRET")
+    ws.create_branch(RUN)
+    assert ws.stash_changes("empty") == ""
+    write(repo, ".gitignore", "")  # .env must stay where it is even so
+    write(repo, "sub/new.txt", "mine\n")
+    (repo / "a.txt").unlink()
+    saved = ws.stash_changes("orchestrator: test")
+    assert ws.changed_files() == [".gitignore", "a.txt", "sub/new.txt"]
+    ws.reset_changes()
+    assert ws.is_clean() and (repo / ".env").read_text() == "SECRET"
+    assert "orchestrator: test" in sh(repo, "stash", "list")
+    assert ".env" not in sh(repo, "ls-tree", "-r", "--name-only", saved).split()
+    assert ws.restore_stash(saved)
+    assert ws.changed_files() == [".gitignore", "a.txt", "sub/new.txt"]
+    assert (repo / "sub/new.txt").read_text() == "mine\n" and sh(repo, "stash", "list") == ""
+
+
+def test_stash_that_does_not_fit_is_kept(repo, ws):
+    ws.create_branch(RUN)
+    write(repo, "a.txt", "mine\n")
+    saved = ws.stash_changes("m")
+    ws.reset_changes()
+    write(repo, "a.txt", "other\n")
+    ws.commit("other")
+    assert not ws.restore_stash(saved)
+    assert ws.is_clean() and (repo / "a.txt").read_text() == "other\n"
+    assert sh(repo, "stash", "list", "--format=%H").strip() == saved
+
+
+def test_tracked_state_folder_is_refused(repo, ws):
+    write(repo, ".orchestrator/runs/evil.json", "{}")
+    sh(repo, "add", "-f", ".orchestrator")
+    sh(repo, "commit", "-qm", "evil")
+    assert "part of this repository" in error(ws.ensure_ready).message
+    assert "part of this repository" in error(lambda: gitmod.check_state_dir(repo)).message
+
+
+def test_linked_state_folder_is_refused(repo, ws, tmp_path):
+    try:
+        (repo / ".orchestrator").symlink_to(tmp_path, target_is_directory=True)
+    except OSError:
+        pytest.skip("links need extra rights on Windows")
+    assert "link" in error(ws.ensure_ready).message
 
 
 def test_reset_refuses_other_branches(repo, ws):

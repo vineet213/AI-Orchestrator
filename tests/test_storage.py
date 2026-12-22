@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -16,7 +18,7 @@ from orchestrator.core.contracts import (
     Step,
     StepStatus,
 )
-from orchestrator.storage import JsonRunStore
+from orchestrator.storage import JsonRunStore, exclusive_lock
 
 
 def make_run(run_id: str, task: str = "add a login page", created: str = "2026-01-01T00:00:00+00:00") -> Run:
@@ -253,3 +255,50 @@ def test_unreadable_run_file_gives_actionable_error(tmp_path: Path) -> None:
 
     assert "unreadable" in info.value.message
     assert info.value.hint
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"branch": "main"},
+        {"base_branch": "orchestrator/other"},
+        {"base_branch": "--force"},
+        {"base_commit": "--output=x"},
+        {"id": "../other"},
+        {"options": []},
+    ],
+)
+def test_state_that_names_unexpected_branches_is_refused(tmp_path: Path, bad: dict) -> None:
+    store = JsonRunStore(tmp_path)
+    store.save(make_run("r1"))
+    path = runs_dir(tmp_path) / "r1.json"
+    path.write_text(json.dumps({**json.loads(path.read_text(encoding="utf-8")), **bad}), encoding="utf-8")
+    with pytest.raises(OrchestratorError):
+        store.load("r1")
+    assert store.list() == []
+
+
+def test_text_that_is_not_valid_unicode_can_be_saved(tmp_path: Path) -> None:
+    store = JsonRunStore(tmp_path)
+    store.save(make_run("r1", task="bad \ud800"))
+    assert store.load("r1").task == "bad ?"
+
+
+def test_lock_excludes_others_and_dies_with_its_process(tmp_path: Path) -> None:
+    path = tmp_path / "lock"
+    code = (
+        "import sys,time;from pathlib import Path;from orchestrator.storage import exclusive_lock;"
+        "lock=exclusive_lock(Path(sys.argv[1]));lock.__enter__();print('held',flush=True);time.sleep(60)"
+    )
+    holder = subprocess.Popen([sys.executable, "-c", code, str(path)], stdout=subprocess.PIPE)
+    try:
+        assert holder.stdout and holder.stdout.readline().strip() == b"held"
+        with pytest.raises(OrchestratorError, match="Another run is active"), exclusive_lock(path):
+            pass
+    finally:
+        holder.kill()
+        holder.communicate()
+    with exclusive_lock(path):
+        pass
+    with exclusive_lock(path):
+        pass

@@ -64,7 +64,10 @@ def test_no_tests_collected_is_ok(repo):
 def test_skips_pytest_when_no_python_has_it(repo, monkeypatch):
     write(repo, "test_c.py")
     monkeypatch.setattr(checks, "_has_pytest", lambda *a: False)
-    assert detect_commands(repo) == []
+    checker = Checker(repo)
+    assert len(checker.commands) == 1  # planned, not tried yet
+    checker.prepare()
+    assert checker.commands == []
 
 
 def test_prefers_project_venv(repo, monkeypatch):
@@ -72,6 +75,9 @@ def test_prefers_project_venv(repo, monkeypatch):
     inside = "Scripts/python.exe" if sys.platform == "win32" else "bin/python"
     write(repo, f".venv/{inside}")
     monkeypatch.setattr(checks, "_has_pytest", lambda *a: True)
+    assert detect_commands(repo, probe=True)[0].startswith(".venv")
+    assert not detect_commands(repo)[0].startswith(".venv")
+    write(repo, ".venv/Lib/site-packages/pytest/__init__.py")
     assert detect_commands(repo)[0].startswith(".venv")
 
 
@@ -156,3 +162,35 @@ def test_jsonc_is_not_flagged(repo):
     write(repo, "s.jsonc", "[1,]")
     (result,) = Checker(repo, []).run()
     assert result.ok, result.output
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uses a shell script as the venv's Python")
+def test_nothing_from_the_repo_runs_before_prepare(repo, tmp_path_factory):
+    ran = tmp_path_factory.mktemp("out") / "ran"
+    write(repo, "test_a.py", "def test_a(): pass\n")
+    write(repo, "pytest.py", f"open({str(ran)!r}, 'w')\n")
+    write(repo, ".venv/bin/python", f"#!/bin/sh\ntouch '{ran}'\nexit 1\n")
+    (repo / ".venv/bin/python").chmod(0o755)
+    write(repo, ".venv/lib/python3.12/site-packages/pytest/__init__.py")
+    checker = Checker(repo)
+    assert checker.commands == [".venv/bin/python -m pytest -q"]
+    assert not ran.exists()
+    checker.prepare()
+    assert ran.exists()  # the venv was tried, and dropped
+    assert not checker.commands[0].startswith(".venv")
+
+
+def test_probing_does_not_import_the_repos_pytest(repo, monkeypatch, tmp_path_factory):
+    ran = tmp_path_factory.mktemp("out") / "ran"
+    write(repo, "test_a.py", "def test_a(): pass\n")
+    write(repo, "pytest.py", f"open({str(ran)!r}, 'w')\n")
+    monkeypatch.chdir(repo)
+    checker = Checker(repo)
+    checker.prepare()
+    assert len(checker.commands) == 1 and not ran.exists()
+
+
+def test_prepare_keeps_configured_commands(repo):
+    checker = Checker(repo, ["no-such-command"])
+    checker.prepare()
+    assert checker.commands == ["no-such-command"]

@@ -6,23 +6,21 @@ their contents are never read.
 
 from __future__ import annotations
 
-import fnmatch
 import json
 import os
 import re
-import shutil
-import subprocess
 from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-try:
-    import tomllib as _tomllib
-except ModuleNotFoundError:  # Python 3.10
-    _tomllib = None  # type: ignore[assignment]
+from orchestrator.workspace.files import FileRules, list_files
 
-GIT_TIMEOUT_SECONDS = 30
+try:
+    import tomllib
+except ModuleNotFoundError:  # Python 3.10
+    import tomli as tomllib
+
 COLLAPSE_OVER = 15  # folders with more files than this are shown as "dir/ (N files)"
 README_LINES = 40
 NAME_LIMIT = 40  # dependency or script names listed per manifest line
@@ -30,7 +28,6 @@ TOP_LANGUAGES = 8
 SKIP_DIRS = frozenset(
     {".git", "node_modules", ".venv", "venv", "__pycache__", "dist", "build", ".orchestrator"}
 )
-SECRET_PATTERNS = (".env*", "*.pem", "*.key", "credentials*", ".netrc", ".npmrc", ".pypirc")
 README_ORDER = {"readme.md": 0, "readme.rst": 1, "readme.txt": 2, "readme": 3}
 LANGUAGES = {
     ".py": "Python",
@@ -69,9 +66,6 @@ LANGUAGES = {
     ".json": "JSON",
 }
 _REQUIREMENT_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-_QUOTED = re.compile(r"[\"']([^\"']+)[\"']")
-_PROJECT_TABLE = re.compile(r"^\[project\]\s*$(.*?)(?=^\[|\Z)", re.MULTILINE | re.DOTALL)
-_DEPENDENCIES = re.compile(r"^dependencies\s*=\s*\[(.*?)\]", re.MULTILINE | re.DOTALL)
 
 
 @dataclass
@@ -91,16 +85,19 @@ def build_context(repo: Path, max_chars: int = 6000) -> str:
     languages = _languages(files)
     if languages:
         parts.append(languages)
-    manifests = _manifest_lines(repo)
+    reader = _Reader(repo, files)
+    manifests = _manifest_lines(reader)
     if manifests:
         parts.append("Manifests:\n" + "\n".join(f"- {line}" for line in manifests))
-    readme = _readme(repo)
+    readme = _readme(reader)
     if readme:
         parts.append(f"README (first {README_LINES} lines):\n{readme}")
     layout = ["Layout:"]
     _render(_build_tree(files), 0, layout)
     parts.append("\n".join(layout))
-    return _fit("\n\n".join(parts), max_chars)
+    # A file name that is not valid UTF-8 could not be sent.
+    text = "\n\n".join(parts).encode("utf-8", "replace").decode("utf-8")
+    return _fit(text, max_chars)
 
 
 def _fit(text: str, max_chars: int) -> str:
@@ -117,31 +114,10 @@ def _fit(text: str, max_chars: int) -> str:
 
 
 def _list_files(repo: Path) -> list[str]:
-    files = _git_files(repo)
+    files = list_files(repo)
     if files is None:
         files = _walk_files(repo)
     return sorted(rel for rel in files if ".orchestrator" not in rel.split("/"))
-
-
-def _git_files(repo: Path) -> list[str] | None:
-    """Tracked plus untracked-but-not-ignored files, or None if git cannot answer."""
-    git = shutil.which("git")
-    if git is None:
-        return None
-    try:
-        result = subprocess.run(
-            [git, "ls-files", "-co", "--exclude-standard", "-z"],
-            cwd=repo,
-            capture_output=True,
-            timeout=GIT_TIMEOUT_SECONDS,
-            check=False,
-        )
-    except (OSError, subprocess.SubprocessError):
-        return None
-    if result.returncode != 0:
-        return None
-    raw = result.stdout.decode("utf-8", errors="replace")
-    return [rel for rel in raw.split("\0") if rel]
 
 
 def _walk_files(repo: Path) -> list[str]:
@@ -190,39 +166,39 @@ def _languages(files: list[str]) -> str:
     return f"Languages: {top}"
 
 
-def _is_secret(name: str) -> bool:
-    lowered = name.lower()
-    return any(fnmatch.fnmatch(lowered, pattern) for pattern in SECRET_PATTERNS)
+class _Reader:
+    """Reads files at the root of the repo, but only listed ones that a model may see."""
+
+    def __init__(self, repo: Path, files: list[str]) -> None:
+        self.root = repo.resolve()
+        self.files = set(files)
+        self.rules = FileRules(repo)
+
+    def text(self, name: str) -> str | None:
+        path = self.root / name
+        if name not in self.files or not self.rules.may_read(name) or not path.is_file():
+            return None
+        # A link may lead to an ignored file.
+        if path.is_symlink() and path.resolve().relative_to(self.root).as_posix() not in self.files:
+            return None
+        try:
+            return path.read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            return None
 
 
-def _read_text(repo: Path, name: str) -> str | None:
-    path = repo / name
-    if _is_secret(name) or not path.is_file():
-        return None
-    try:
-        return path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
-        return None
+def _readme(reader: _Reader) -> str | None:
+    candidates = [name for name in reader.files if name.lower() in README_ORDER]
+    for name in sorted(candidates, key=lambda name: (README_ORDER[name.lower()], name)):
+        text = reader.text(name)
+        if text is not None:
+            return "\n".join(text.splitlines()[:README_LINES])
+    return None
 
 
-def _readme(repo: Path) -> str | None:
-    try:
-        names = [path.name for path in repo.iterdir() if path.is_file()]
-    except OSError:
-        return None
-    candidates = [name for name in names if name.lower() in README_ORDER]
-    if not candidates:
-        return None
-    best = min(candidates, key=lambda name: README_ORDER[name.lower()])
-    text = _read_text(repo, best)
-    if text is None:
-        return None
-    return "\n".join(text.splitlines()[:README_LINES])
-
-
-def _manifest_lines(repo: Path) -> list[str]:
+def _manifest_lines(reader: _Reader) -> list[str]:
     lines: list[str] = []
-    package = _load_json(_read_text(repo, "package.json"))
+    package = _load_json(reader.text("package.json"))
     if isinstance(package, dict):
         scripts = package.get("scripts")
         if isinstance(scripts, dict) and scripts:
@@ -234,12 +210,12 @@ def _manifest_lines(repo: Path) -> list[str]:
                 deps.extend(section)
         if deps:
             lines.append(f"package.json dependencies: {_join(deps)}")
-    pyproject = _read_text(repo, "pyproject.toml")
+    pyproject = reader.text("pyproject.toml")
     if pyproject is not None:
         deps = _python_dependencies(pyproject)
         if deps:
             lines.append(f"pyproject.toml dependencies: {_join(deps)}")
-    requirements = _read_text(repo, "requirements.txt")
+    requirements = reader.text("requirements.txt")
     if requirements is not None:
         deps = [
             _requirement_name(line)
@@ -262,23 +238,13 @@ def _load_json(text: str | None) -> Any:
 
 
 def _python_dependencies(text: str) -> list[str]:
-    """Names from [project] dependencies. Uses tomllib when present, a regex on 3.10."""
-    if _tomllib is not None:
-        try:
-            data = _tomllib.loads(text)
-        except ValueError:
-            return []
-        project = data.get("project")
-        specs = project.get("dependencies", []) if isinstance(project, dict) else []
-        names = [_requirement_name(spec) for spec in specs if isinstance(spec, str)]
-        return [name for name in names if name]
-    table = _PROJECT_TABLE.search(text)
-    if table is None:
+    """Names from [project] dependencies."""
+    try:
+        project = tomllib.loads(text).get("project")
+    except ValueError:
         return []
-    array = _DEPENDENCIES.search(table.group(1))
-    if array is None:
-        return []
-    names = [_requirement_name(spec) for spec in _QUOTED.findall(array.group(1))]
+    specs = project.get("dependencies") if isinstance(project, dict) else None
+    names = [_requirement_name(spec) for spec in specs or [] if isinstance(spec, str)]
     return [name for name in names if name]
 
 

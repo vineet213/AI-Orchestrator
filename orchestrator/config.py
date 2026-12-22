@@ -53,6 +53,8 @@ DEFAULT_FILE = """\
 #     type: openai
 #     base_url: https://openrouter.ai/api/v1
 #     api_key_env: OPENROUTER_API_KEY    # the variable's name, not the key
+# roles:
+#   reviewer: {provider: openrouter, model: some-model}
 """
 
 
@@ -262,6 +264,10 @@ def _guard_repo_file(data: dict[str, Any], source: str) -> None:
     )
     if "providers" in data:
         _fail(source, "'providers' (servers and API key variables) is not allowed here", hint)
+    roles = data.get("roles")
+    for role, raw in roles.items() if isinstance(roles, dict) else ():
+        if isinstance(raw, dict) and "provider" in raw:
+            _fail(source, f"'roles.{role}.provider' (where your code is sent) is not allowed here", hint)
     if data.get("allow_shell"):
         _fail(source, "'allow_shell' cannot be enabled here", hint)
 

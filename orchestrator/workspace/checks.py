@@ -10,6 +10,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import warnings
 from collections.abc import Iterator
 from pathlib import Path
@@ -31,7 +32,11 @@ _MAX_SYNTAX_BYTES = 5_000_000
 
 
 class Checker:
-    """Runs the configured check commands, or the detected ones when `commands` is None."""
+    """Runs the configured check commands, or the detected ones when `commands` is None.
+
+    Making one only looks at files, so `commands` is what is planned. `prepare` starts the project's
+    Python, which may be code from the repository: call it after the user has said yes.
+    """
 
     def __init__(self, repo: Path, commands: list[str] | None = None, timeout: float = 600) -> None:
         self.repo = Path(repo)
@@ -39,9 +44,13 @@ class Checker:
         self._detect = commands is None
         self.commands: list[str] = detect_commands(self.repo) if commands is None else list(commands)
 
+    def prepare(self) -> None:
+        """Drop detected checks that cannot run here. Configured ones stay, and fail if they must."""
+        if self._detect:
+            self.commands = detect_commands(self.repo, probe=True)
+
     def run(self) -> list[CheckResult]:
-        if self._detect:  # the run itself may have added the first tests
-            self.commands = detect_commands(self.repo)
+        self.prepare()  # again, because the run itself may have added the first tests
         syntax = _syntax_check(self.repo)
         results = [syntax] if syntax else []
         return results + [self._run_one(command) for command in self.commands]
@@ -77,9 +86,10 @@ def _output(done: ProcResult) -> str:
 # ---------------------------------------------------------------- detection
 
 
-def detect_commands(repo: Path) -> list[str]:
+def detect_commands(repo: Path, probe: bool = False) -> list[str]:
+    """Without `probe`, nothing is executed and the Python is a best guess."""
     commands = []
-    if _has_python_tests(repo) and (python := _python_with_pytest(repo)):
+    if _has_python_tests(repo) and (python := _python_for_pytest(repo, probe)):
         commands.append(f"{python} -m pytest -q")
     if js := _js_command(repo):
         commands.append(js)
@@ -124,22 +134,33 @@ def _quote(path: str) -> str:
     return subprocess.list2cmdline([path]) if os.name == "nt" else shlex.quote(path)
 
 
-def _has_pytest(python: str, repo: Path) -> bool:
-    env = {"PYTHONDONTWRITEBYTECODE": "1"}
-    return run_process([python, "-c", "import pytest"], repo, 30, env=env).exit_code == 0
+def _has_pytest(python: str) -> bool:
+    # From an empty folder, or `import pytest` would load a pytest.py that lies in the repo.
+    with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as empty:
+        env = {"PYTHONDONTWRITEBYTECODE": "1", "PYTHONSAFEPATH": "1"}
+        return run_process([python, "-c", "import pytest"], empty, 30, env=env).exit_code == 0
 
 
-def _python_with_pytest(repo: Path) -> str | None:
+def _venv_lists_pytest(venv: Path) -> bool:
+    return any(venv.glob("[Ll]ib*/python*/site-packages/pytest")) or any(
+        venv.glob("[Ll]ib/site-packages/pytest")
+    )
+
+
+def _python_for_pytest(repo: Path, probe: bool) -> str | None:
     """The interpreter to use, quoted for the shell."""
     inside = ("Scripts", "python.exe") if os.name == "nt" else ("bin", "python")
     for venv in (".venv", "venv"):
         relative = Path(venv, *inside)
-        if (repo / relative).exists() and _has_pytest(str(repo.resolve() / relative), repo):
+        if not (repo / relative).exists():
+            continue
+        if _has_pytest(str(repo.resolve() / relative)) if probe else _venv_lists_pytest(repo / venv):
             return _quote(str(relative))
     for name in ("python", "python3"):
-        if shutil.which(name) and _has_pytest(name, repo):
+        path = shutil.which(name)
+        if path and (not probe or _has_pytest(os.path.abspath(path))):
             return name
-    if sys.executable and _has_pytest(sys.executable, repo):
+    if sys.executable and (not probe or _has_pytest(sys.executable)):
         return _quote(sys.executable)
     return None
 

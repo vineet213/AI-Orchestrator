@@ -14,6 +14,7 @@ from typing import IO
 
 _WINDOWS = os.name == "nt"
 _PIPE_GRACE = 1.0  # seconds to wait for output after the process itself has ended
+_TERM_GRACE = 2.0  # seconds to clean up (git removes its lock files) before being killed
 
 
 @dataclass
@@ -81,20 +82,24 @@ def kill_tree(proc: subprocess.Popen[bytes]) -> None:
         # Descendants can start their own group, so the group alone is not enough.
         descendants = _descendants(proc.pid)
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
-        for pid in descendants:
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except (ProcessLookupError, PermissionError):
-                pass
+            _signal_tree(proc.pid, descendants, signal.SIGTERM)
+            _wait(proc, _TERM_GRACE)
+        finally:  # even if Ctrl-C is pressed again while waiting
+            _signal_tree(proc.pid, [*descendants, *_descendants(proc.pid)], signal.SIGKILL)
     if proc.poll() is None:
         proc.kill()
     try:
         proc.wait(timeout=5)
     except subprocess.TimeoutExpired:
         pass
+
+
+def _signal_tree(group: int, others: list[int], number: int) -> None:
+    for send, pid in [(os.killpg, group), *((os.kill, pid) for pid in others)]:
+        try:
+            send(pid, number)
+        except (ProcessLookupError, PermissionError):
+            pass
 
 
 def _descendants(root: int) -> list[int]:

@@ -5,11 +5,11 @@ Sibling modules are imported inside functions so that `--help` stays fast.
 
 from __future__ import annotations
 
-import fnmatch
 import shutil
 import subprocess
 import sys
 import tempfile
+from contextlib import AbstractContextManager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -17,23 +17,7 @@ from typing import TYPE_CHECKING, Any
 from orchestrator.core.contracts import OrchestratorError
 
 if TYPE_CHECKING:
-    from orchestrator.core.contracts import UI, Coder, Config, Provider
-
-SECRET_PATTERNS = (
-    ".env",
-    ".env.*",
-    "*.pem",
-    "*.key",
-    "*.p12",
-    "*.pfx",
-    "id_rsa*",
-    "id_ed25519*",
-    "credentials*.json",
-    "secrets.*",
-    ".npmrc",
-    ".pypirc",
-)
-SAFE_SUFFIXES = (".example", ".sample", ".template", ".pub")
+    from orchestrator.core.contracts import UI, Coder, Config, Provider, Run
 
 
 def is_interactive() -> bool:
@@ -83,13 +67,6 @@ def repo_state(start: Path) -> str:
     if git(start, "rev-parse", "--is-inside-work-tree").stdout.strip() != "true":
         return "no-git"
     return "ready" if git(start, "rev-parse", "--verify", "-q", "HEAD").returncode == 0 else "no-commits"
-
-
-def looks_secret(path: str) -> bool:
-    name = path.rsplit("/", 1)[-1].lower()
-    if name.endswith(SAFE_SUFFIXES):
-        return False
-    return any(fnmatch.fnmatchcase(name, pattern) for pattern in SECRET_PATTERNS)
 
 
 def files_to_commit(folder: Path, state: str) -> list[str]:
@@ -171,8 +148,17 @@ def make_workspace(repo: Path) -> Any:
 
 def make_store(repo: Path) -> Any:
     from orchestrator.storage import JsonRunStore
+    from orchestrator.workspace.git import check_state_dir
 
+    check_state_dir(repo)
     return JsonRunStore(repo)
+
+
+def run_lock(repo: Path) -> AbstractContextManager[None]:
+    """Only one process at a time may change this working tree. Kept in its private git folder."""
+    from orchestrator.storage import exclusive_lock
+
+    return exclusive_lock(repo / _git_ok(repo, "rev-parse", "--git-path", "orchestrator.lock").strip())
 
 
 def make_checker(repo: Path, config: Config) -> Any:
@@ -266,3 +252,16 @@ def diffstat(repo: Path, base: str, branch: str) -> str:
 
 def branch_exists(repo: Path, branch: str) -> bool:
     return git(repo, "rev-parse", "--verify", "-q", f"refs/heads/{branch}").returncode == 0
+
+
+def unrecorded_commits(repo: Path, run: Run) -> list[str]:
+    """Commits that only the run's branch holds and the run did not make, as "hash subject"."""
+    result = git(
+        repo, "log", "--format=%H %h %s", f"refs/heads/{run.branch}",
+        "--not", run.base_commit, f"--exclude={run.branch}", "--branches", "--tags", "--remotes", "--",
+    )  # fmt: skip
+    if result.returncode != 0:
+        return ["(could not compare the branch with its starting point)"]
+    recorded = {step.commit for step in run.steps}
+    lines = (line.split(" ", 1) for line in result.stdout.splitlines())
+    return [text for full, text in lines if full not in recorded]

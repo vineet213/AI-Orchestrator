@@ -1,3 +1,4 @@
+import contextlib
 import shutil
 import subprocess
 from pathlib import Path
@@ -80,7 +81,7 @@ class Workspace:
     def __init__(self):
         self.branch, self.dirty, self.calls = "main", [], []
 
-    def ensure_ready(self):
+    def ensure_ready(self, allow_changes=False):
         self.calls.append("ensure_ready")
 
     def current_branch(self):
@@ -94,6 +95,15 @@ class Workspace:
 
     def reset_changes(self):
         self.calls.append("reset")
+        self.dirty = []
+
+    def stash_changes(self, message):
+        self.calls.append("stash")
+        return "abc123"
+
+    def restore_stash(self, saved):
+        self.calls.append("restore")
+        return True
 
     def checkout(self, name):
         self.branch = name
@@ -114,7 +124,9 @@ class Fakes:
     def __init__(self):
         self.store, self.workspace = Store(), Workspace()
         self.tasks: list[str] = []
-        self.overrides = None
+        self.overrides = self.options = None
+        self.missing: list[str] = []
+        self.extra: list[str] = []
         self.outcome: BaseException | RunStatus = RunStatus.COMPLETED
 
 
@@ -123,7 +135,8 @@ def fakes(monkeypatch, tmp_path):
     state = Fakes()
 
     class Engine:
-        def start(self, task):
+        def start(self, task, options=None):
+            state.options = options
             state.tasks.append(task)
             run = make_run("new", RunStatus.RUNNING)
             state.store.save(run)
@@ -148,7 +161,9 @@ def fakes(monkeypatch, tmp_path):
     monkeypatch.setattr(wiring, "make_store", lambda root: state.store)
     monkeypatch.setattr(wiring, "make_workspace", lambda root: state.workspace)
     monkeypatch.setattr(wiring, "diffstat", lambda *a: " app.py | 2 +-")
-    monkeypatch.setattr(wiring, "branch_exists", lambda *a: True)
+    monkeypatch.setattr(wiring, "branch_exists", lambda root, name: name not in state.missing)
+    monkeypatch.setattr(wiring, "unrecorded_commits", lambda *a: state.extra)
+    monkeypatch.setattr(wiring, "run_lock", lambda root: contextlib.nullcontext())
     monkeypatch.setattr(wiring, "git", lambda *a: subprocess.CompletedProcess(a, 0, "main\n", ""))
     return state
 
@@ -258,9 +273,62 @@ def test_discard_asks_first_and_resets_leftovers(fakes):
     assert "junk.py" in result.output
     assert not fakes.workspace.calls
     assert invoke("discard", input="y\n").exit_code == 0
-    assert fakes.workspace.calls == ["reset", "delete orchestrator/half"]
+    assert fakes.workspace.calls == ["stash", "reset", "delete orchestrator/half"]
     assert fakes.workspace.branch == "main"
     assert fakes.store.runs[0].status == RunStatus.DISCARDED
+
+
+def test_resume_restores_options_and_new_flags_win(fakes):
+    invoke("--yes", "--no-checks", "--max-attempts", "5", "x y")
+    assert fakes.options == {"checks": [], "max_attempts": 5}
+    run = make_run("half", RunStatus.PAUSED)
+    run.options = {**fakes.options, "_before": {}}
+    fakes.store.runs = [run]
+    assert invoke("resume", "--check", "make test").exit_code == 0
+    assert fakes.overrides == {"checks": ["make test"], "max_attempts": 5}
+    assert run.options == {"checks": ["make test"], "max_attempts": 5, "_before": {}}
+
+
+def test_run_refuses_to_start_on_a_run_branch(fakes, monkeypatch):
+    done = subprocess.CompletedProcess([], 0, "orchestrator/old\n", "")
+    monkeypatch.setattr(wiring, "git", lambda *a: done)
+    result = invoke("-y", "x y")
+    assert result.exit_code == 1 and "orchestrator accept" in result.output and not fakes.tasks
+
+
+@pytest.mark.parametrize("command", ["accept", "discard"])
+def test_missing_base_branch_is_explained(fakes, command):
+    fakes.store.runs, fakes.missing = [make_run("done")], ["main"]
+    fakes.workspace.branch = "orchestrator/done"
+    result = invoke(command, "-y")
+    assert result.exit_code == 1 and "--into BRANCH" in result.output and not fakes.workspace.calls
+    assert invoke(command, "-y", "--into", "orchestrator/x").exit_code == 1
+    result = invoke(command, "-y", "--into", "trunk")
+    assert result.exit_code == 0, result.output
+    assert fakes.workspace.branch == "trunk" or "merge orchestrator/done into trunk" in fakes.workspace.calls
+
+
+def test_discard_protects_the_users_own_commits(fakes):
+    fakes.store.runs, fakes.extra = [make_run("done")], ["abc my own work"]
+    result = invoke("discard", "-y")
+    assert result.exit_code == 1 and "my own work" in result.output and not fakes.workspace.calls
+    result = invoke("discard", input="n\n")
+    assert "losing the 1 commit" in result.output and not fakes.workspace.calls
+    assert invoke("discard", "-y", "--force").exit_code == 0
+
+
+def test_doctor_runs_no_code_from_the_repository(fakes, monkeypatch):
+    class Checker:
+        def __init__(self):
+            self.commands = ["pytest -q"]
+
+        def __getattr__(self, name):
+            pytest.fail(f"doctor used {name}")
+
+    monkeypatch.setattr(wiring, "make_checker", lambda root, config: Checker())
+    monkeypatch.setattr(wiring, "role_names", lambda config: [])
+    monkeypatch.setattr(wiring, "load_config", lambda *a: type("C", (), {"coder_backend": "auto"}))
+    assert "pytest -q" in invoke("doctor").output
 
 
 def test_show_and_history(fakes):
@@ -323,13 +391,6 @@ def test_setup_after_yes(git_env, monkeypatch):
         ["git", "ls-files"], cwd=git_env, capture_output=True, text=True, check=True
     ).stdout.split()
     assert log == [".env", ".gitignore", "app.py"]
-
-
-def test_looks_secret():
-    assert wiring.looks_secret("a/.env.local")
-    assert wiring.looks_secret("deploy.pem")
-    assert not wiring.looks_secret(".env.example")
-    assert not wiring.looks_secret("keys.py")
 
 
 # ---------------------------------------------------------------- end to end with the real modules

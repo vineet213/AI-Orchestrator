@@ -2,12 +2,14 @@ from __future__ import annotations
 
 import os
 import random
+import subprocess
 from pathlib import Path
 
 import pytest
 
 from orchestrator.coders import edits as edits_module
 from orchestrator.coders.edits import Edit, EditError, apply_edits, parse_edits, resolve_path
+from orchestrator.workspace.git import GitWorkspace
 
 
 def writes(reply: str) -> dict[str, str]:
@@ -47,6 +49,15 @@ CODE = "x = 1\ny = 2\n"
         "```\nFILE: src/a.py\n```python\nx = 1\ny = 2\n```\n```",
         "```\nFILE: src/a.py\n```python\nx = 1\ny = 2\n```\nEND FILE\n```",
         "<think>FILE: no.py\n```\nbad\n```</think>\nFILE: src/a.py\n```\nx = 1\ny = 2\n```",
+        "Here's the code for `src/a.py`:\n\n```python\nx = 1\ny = 2\n```",
+        "First, create a new file named `src/a.py`:\n```python\nx = 1\ny = 2\n```",
+        "1. Create a file called **src/a.py** with the following content:\n```python\nx = 1\ny = 2\n```",
+        "### Step 1: Create `src/a.py`\n\n```python\nx = 1\ny = 2\n```",
+        "1. **`src/a.py`** - the main file\n```python\nx = 1\ny = 2\n```",
+        "1. **Create `src/a.py`:**\n\n   ```python\n   x = 1\n   y = 2\n   ```",
+        "```python\nFILE: src/a.py\nx = 1\ny = 2\n```",
+        "FILE: src/a.py\n```python\nx = 1\ny = 2\nEND FILE\n```",
+        "### src/a.py\n```python\nx = 1\ny = 2\n```\nRun it:\n```\npython src/a.py\n```",
         "FILE: src/a.py\n```\nx = 1\ny = 2\n```\nRun it:\n```bash\npython src/a.py\n```",
     ],
 )
@@ -101,10 +112,52 @@ def test_diffs_are_refused():
 
 
 def test_delete():
-    assert parse_edits("DELETE: src/old.py\n- DELETE FILE: `b.py`") == [
+    assert parse_edits("DELETE: src/old.py\nI strip `<think>` tags.\nDELETE: b.py") == [
         Edit("delete", "src/old.py"),
         Edit("delete", "b.py"),
     ]
+
+
+WRITE = "FILE: a.py\n```\nx = 1\n```\nEND FILE\n"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Sure.\n<think>\nDELETE: other.py\nNo, keep it.\n</think>",
+        "Sure. <think>I could\nDELETE: other.py\n</think> No.",
+        "```\n<think>\nDELETE: other.py\n</think>\n```",
+        "DELETE: other.py\nNo, keep it.\n</think>",  # the template swallowed the opening tag
+        "- Delete: other.py",
+        "* DELETE: other.py",
+        "**DELETE: other.py**",
+        "delete: other.py",
+        " DELETE: other.py",
+        "DELETE: `other.py`",
+        "DELETE: other.py (not needed)",
+        "DELETE FILE: other.py",
+        "DELETE: nothing here",
+        "```\nTo remove it, write\nDELETE: other.py\n```",
+    ],
+)
+def test_only_a_plain_line_deletes(text):
+    assert [(e.kind, e.path) for e in parse_edits(f"{text}\n{WRITE}")] == [("write", "a.py")]
+    with pytest.raises(EditError):
+        parse_edits(text)
+
+
+def test_unfinished_thought_and_trailing_summary_do_not_delete():
+    assert len(parse_edits(f"{WRITE}Summary:\n- Delete: other.py\n")) == 1
+    assert len(parse_edits(f"{WRITE}<think>\nDELETE: other.py\n")) == 1
+    with pytest.raises(EditError, match="unclear whether the DELETE line"):
+        parse_edits("FILE: notes.txt\nWrite\nDELETE: other.py\nto delete.\nEND FILE")
+
+
+def test_think_tags_in_file_contents_survive():
+    text = "<think>\nDELETE: b.py\n</think>\n"
+    assert writes(f"<think>hm</think>\nFILE: a.txt\n```\n{text}```\nEND FILE") == {"a.txt": text}
+    reply = "EDIT: a.py\n<<<<<<< SEARCH\n<think>\n=======\n</think>\n>>>>>>> REPLACE"
+    assert parse_edits(reply) == [replace("a.py", "<think>\n", "</think>\n")]
 
 
 # ---------------------------------------------------------------- parsing SEARCH/REPLACE
@@ -179,6 +232,7 @@ def test_parser_never_crashes_on_noise():
             "",
             "x = 1",
         ),
+        *("<think>", "x </think> y", "### Create `g.py`:"),
         *("<<<<<<< SEARCH", "=======", ">>>>>>> REPLACE", "# src/d.py", "e.py", "file: f.yml", "prose here"),
     ]
     rng = random.Random(1)
@@ -479,3 +533,89 @@ def test_links(tmp_path):
         apply_edits(repo, [Edit("delete", "in")])
     apply_edits(repo, [Edit("write", "in/x.py", "x\n")])
     assert (repo / "real/x.py").exists() and (outside / "f.txt").read_text() == "safe\n"
+
+
+# ---------------------------------------------------------------- protected and ignored files
+
+
+def test_several_titled_blocks():
+    reply = "### `a.py`\n```python\nx = 1\n```\n\n### `requirements.txt`\n```\nFlask\n```\n"
+    assert writes(reply) == {"a.py": "x = 1\n", "requirements.txt": "Flask\n"}
+
+
+@pytest.mark.parametrize("intro", ["Here is how to call `a.py`:", "Create a route in `a.py`:"])
+def test_a_snippet_that_mentions_a_file_is_not_the_file(intro):
+    with pytest.raises(EditError, match="without a file name"):
+        parse_edits(f"{intro}\n```python\nx = 1\n```")
+
+
+@pytest.fixture
+def git_repo(tmp_path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    for args in (["init", "-q"], ["config", "user.name", "T"], ["config", "user.email", "t@example.com"]):
+        subprocess.run(["git", *args], cwd=repo, check=True)
+    (repo / ".gitignore").write_text(".env\nlocal.db\ncache/\n")
+    (repo / "app.py").write_text("x = 1\n")
+    subprocess.run(["git", "add", "-A"], cwd=repo, check=True)
+    subprocess.run(["git", "commit", "-qm", "first"], cwd=repo, check=True)
+    (repo / ".env").write_text("TOKEN=PRIVATE\n")
+    (repo / "local.db").write_text("PRIVATE\n")
+    (repo / "cache").mkdir()
+    (repo / "cache/x.txt").write_text("PRIVATE\n")
+    return repo
+
+
+def every_kind(path: str) -> list[Edit]:
+    return [Edit("delete", path), Edit("write", path, "x\n"), replace(path, "nope\n", "x\n")]
+
+
+def refused(repo: Path, path: str) -> None:
+    before = snapshot(repo)
+    for edit in every_kind(path):
+        with pytest.raises(EditError) as info:
+            apply_edits(repo, [edit])
+        assert "PRIVATE" not in str(info.value)
+    assert snapshot(repo) == before
+
+
+@pytest.mark.parametrize(
+    "path",
+    [
+        ".env",
+        ".ENV",
+        "sub/.env",
+        ".e\u200cnv",
+        ".orchestrator.yaml",
+        "opencode.json",
+        "local.db",
+        "cache/x.txt",
+    ],
+)
+def test_protected_and_ignored_files_are_refused(git_repo, path):
+    refused(git_repo, path)
+
+
+def test_ignored_files_stay_off_limits_when_gitignore_changes(git_repo):
+    GitWorkspace(git_repo).create_branch("orchestrator/x")
+    apply_edits(git_repo, [Edit("write", ".gitignore", "# nothing\n")])
+    refused(git_repo, "local.db")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="links need extra rights on Windows")
+def test_other_names_of_protected_files_are_refused(git_repo):
+    (git_repo / "soft.txt").symlink_to(".env")
+    (git_repo / "soft2.txt").symlink_to("local.db")
+    os.link(git_repo / ".env", git_repo / "hard.txt")
+    os.link(git_repo / "local.db", git_repo / "hard2.txt")
+    for path in ("soft.txt", "soft2.txt", "hard.txt", "hard2.txt"):
+        refused(git_repo, path)
+
+
+def test_ordinary_files_and_new_ignored_ones_are_fine(git_repo):
+    (git_repo / "force.db").write_text("a\n")
+    (git_repo / ".gitignore").write_text("*.db\n")
+    subprocess.run(["git", "add", "-f", "force.db"], cwd=git_repo, check=True)
+    writes = [Edit("write", p, "y\n") for p in ("app.py", "force.db", "new.db", ".env.example", "a[1].py")]
+    assert len(apply_edits(git_repo, writes)) == 5
+    apply_edits(git_repo, [Edit("write", "a[1].py", "z\n")])

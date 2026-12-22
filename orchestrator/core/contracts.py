@@ -205,9 +205,9 @@ class CheckRunner(Protocol):
 
 
 class Workspace(Protocol):
-    def ensure_ready(self) -> None:
+    def ensure_ready(self, allow_changes: bool = False) -> None:
         """Raise OrchestratorError unless this is a git repo with a commit, an identity
-        and no uncommitted changes. Also hides .orchestrator/ via .git/info/exclude."""
+        and (by default) no uncommitted changes. Also hides .orchestrator/ via .git/info/exclude."""
 
     def current_branch(self) -> str: ...
 

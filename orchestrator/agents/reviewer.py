@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from orchestrator.core.contracts import (
@@ -13,6 +14,7 @@ from orchestrator.core.contracts import (
     Run,
     Step,
 )
+from orchestrator.protect import is_protected
 
 from .parsing import json_values
 
@@ -75,6 +77,35 @@ def _parse(reply: str) -> Review | None:
     return review if review.approved or review.feedback else None
 
 
+def _without_secrets(diff: str) -> str:
+    """Drop the changes to protected files, keeping their titles so that the gap is visible."""
+    parts = re.split(r"(?m)^(?=diff --)", diff)
+    return "".join(
+        part.split("\n", 1)[0] + "\n[content hidden: protected file]\n" if _names_protected(part) else part
+        for part in parts
+    )
+
+
+def _names_protected(part: str) -> bool:
+    title = part.split("\n", 1)[0]
+    if not title.startswith("diff --"):
+        return False
+    names = [re.sub(r"^diff --\w+ ", "", title)]
+    # Unquoted names may hold spaces, so where the first one ends is unclear: try every place.
+    for gap in re.finditer(r"\s+", names[0]):
+        names += [names[0][: gap.start()], names[0][gap.end() :]]
+    names += re.findall(r'"((?:\\.|[^"\\])*)"', title)
+    return any(is_protected(_unquote(name.strip('"'))) for name in names)
+
+
+def _unquote(name: str) -> str:
+    """Undo git's C-style quoting, in which \\303\\251 is one letter."""
+    if "\\" not in name:
+        return name
+    text = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m[1], 8) & 255), name)
+    return re.sub(r"\\(.)", r"\1", text)
+
+
 def _describe(check: CheckResult) -> str:
     if check.ok:
         return f"- passed: {check.command}"
@@ -98,7 +129,7 @@ class Reviewer:
                     detail=step.detail,
                     later="Later steps (not part of this review): " + "; ".join(later) if later else "",
                     checks="\n".join(map(_describe, checks)) or "none",
-                    diff=diff.replace("</diff>", "<\\/diff>"),
+                    diff=_without_secrets(diff).replace("</diff>", "<\\/diff>"),
                 ),
             ),
         ]

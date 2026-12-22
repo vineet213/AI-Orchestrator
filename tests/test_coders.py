@@ -2,14 +2,17 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import shutil
 import subprocess
+import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import pytest
 
+from orchestrator import protect
 from orchestrator.coders import BuiltinCoder, OpenCodeCoder, create_coder
 from orchestrator.coders import opencode as opencode_module
 from orchestrator.core.contracts import (
@@ -22,6 +25,7 @@ from orchestrator.core.contracts import (
     Step,
 )
 from orchestrator.process import ProcResult
+from orchestrator.workspace.git import GitWorkspace
 
 
 class FakeProvider:
@@ -143,6 +147,71 @@ def test_builtin_works_outside_git(tmp_path):
     assert BuiltinCoder(tmp_path, provider).run(request("Change app.py")).ok
 
 
+def commit(repo: Path) -> None:
+    subprocess.run(["git", "add", "-Af"], cwd=repo, check=True)
+    who = ["-c", "user.name=T", "-c", "user.email=t@example.com"]
+    subprocess.run(["git", *who, "commit", "-qm", "x"], cwd=repo, check=True)
+
+
+def test_builtin_never_sends_protected_files(repo):
+    (repo / ".env").write_text("DATABASE=PRIVATE\n")
+    (repo / "server.key").write_text("PRIVATE\n")
+    (repo / ".env.example").write_text("DATABASE=\n")
+    commit(repo)
+    reply = "FILE: .env\n```\nDATABASE=x\n```"
+    provider = FakeProvider(reply, reply)
+    result = BuiltinCoder(repo, provider).run(request("Read the DATABASE setting from .env and server.key"))
+    assert not result.ok and "protected" in result.error
+    assert (repo / ".env").read_text() == "DATABASE=PRIVATE\n"
+    prompts = "\n".join(m.content for call in provider.calls for m in call)
+    assert "PRIVATE" not in prompts and "FILE: .env.example" in prompts
+
+
+def test_builtin_keeps_ignored_files_private_when_gitignore_changes(repo):
+    (repo / ".gitignore").write_text(".env\nnotes.txt\n")
+    commit(repo)
+    (repo / ".env").write_text("PRIVATE\n")
+    (repo / "notes.txt").write_text("PRIVATE\n")
+    GitWorkspace(repo).create_branch("orchestrator/x")
+    (repo / ".gitignore").write_text("")
+    provider = FakeProvider("FILE: a.py\n```\nx\n```")
+    assert BuiltinCoder(repo, provider).run(request("Use .env and notes.txt")).ok
+    assert "PRIVATE" not in provider.calls[0][1].content
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="other systems refuse such names")
+def test_builtin_with_a_file_name_that_is_not_utf8(repo):
+    name = os.fsdecode(b"caf\xe9.txt")
+    (repo / ".gitignore").write_text("caf*\n")
+    commit(repo)
+    (repo / name).write_text("login PRIVATE\n")
+    GitWorkspace(repo).create_branch("orchestrator/x")
+    (repo / ".gitignore").write_text("")
+    provider = FakeProvider("FILE: a.py\n```\nx\n```")
+    assert BuiltinCoder(repo, provider).run(request("Add a login page to caf\ufffd.txt")).ok
+    prompt = provider.calls[0][1].content
+    prompt.encode("utf-8")
+    assert "PRIVATE" not in prompt
+    make(repo).config()
+
+
+def test_builtin_builds_a_flask_api_from_a_typical_small_model_reply(repo):
+    """The way qwen2.5-coder:7b likes to answer, whatever format it was asked for."""
+    app = "from flask import Flask, jsonify\n\napp = Flask(__name__)\ntodos = []\n"
+    reply = (
+        "To create a simple Flask todo API, follow these steps:\n\n"
+        f"### Step 1: Create `app.py`\n\n```python\n{app}```\n\n"
+        "### Step 2: Create `requirements.txt`\n\n```\nFlask==3.0.0\n```\n\n"
+        "### Step 3: Run it\n\n```\npip install -r requirements.txt\npython app.py\n```\n\n"
+        "- **GET /todos**: lists the todos.\n"
+    )
+    result = BuiltinCoder(repo, FakeProvider(reply)).run(request("Create a Flask todo API"))
+    assert result.ok, result.error
+    assert (repo / "app.py").read_text() == app
+    assert (repo / "requirements.txt").read_text() == "Flask==3.0.0\n"
+    assert {p.name for p in repo.iterdir()} == {".git", "app.py", "requirements.txt"}
+
+
 # ---------------------------------------------------------------- choosing
 
 
@@ -200,8 +269,54 @@ def test_opencode_config(repo, monkeypatch):
     rules = config["agent"]["orchestrator"]["permission"]
     assert (rules["bash"], rules["webfetch"], rules["external_directory"]) == ("deny", "deny", "deny")
     assert next(iter(rules)) == "*" and next(iter(rules["edit"])) == "*"
-    assert make(repo, allow_shell=True).config()["permission"]["bash"] == "allow"
+    assert make(repo, allow_shell=True).config()["agent"]["orchestrator"]["permission"]["bash"] == "allow"
     assert "apiKey" not in make(repo).config()["provider"]["orchestrator-my-llm"]["options"]
+
+
+def allowed(rules: dict[str, str], path: str) -> bool:
+    """OpenCode's own matching: the last rule wins and * matches anything."""
+    found = [v for k, v in rules.items() if re.fullmatch(re.escape(k).replace(r"\*", ".*"), path, re.DOTALL)]
+    return found[-1] == "allow"
+
+
+def test_opencode_rules_agree_with_ours(repo):
+    rules = make(repo).config()["agent"]["orchestrator"]["permission"]
+    names = [p.replace("*", "x") for p in (*protect._SECRET, *protect._INTERNAL_FILES)]
+    names += [
+        ".git/config",
+        ".GIT/config",
+        ".orchestrator/runs/a.json",
+        ".env.example",
+        "id_rsa.pub",
+        "app.py",
+    ]
+    for name in names:
+        for path in (name, f"a b/{name}"):
+            for kind in ("read", "edit"):
+                assert allowed(rules[kind], path) is not protect.is_protected(path), (kind, path)
+
+
+def test_opencode_rules_for_this_repo(repo):
+    (repo / ".gitignore").write_text("local.db\ncache/\n")
+    commit(repo)
+    assert make(repo).config()["agent"]["orchestrator"]["permission"]["grep"] == "allow"
+    (repo / "local.db").write_text("x")
+    (repo / "cache").mkdir()
+    (repo / "cache/a").write_text("x")
+    (repo / ".env").write_text("x")
+    rules = make(repo).config()["agent"]["orchestrator"]["permission"]
+    assert rules["grep"] == "deny"  # it cannot be kept out of a single file
+    assert not allowed(rules["edit"], "local.db") and not allowed(rules["edit"], "cache/a")
+    assert allowed(rules["read"], "local.db")
+
+
+def test_opencode_gets_the_repos_agent_guide_unless_it_is_a_secret(repo):
+    (repo / "AGENTS.md").write_text("Use tabs.")
+    assert make(repo).config()["instructions"] == [str(repo.resolve() / "AGENTS.md")]
+    (repo / "AGENTS.md").unlink()
+    (repo / ".env").write_text("x")
+    os.link(repo / ".env", repo / "AGENTS.md")
+    assert make(repo).config()["instructions"] == []
 
 
 @pytest.mark.parametrize(
@@ -342,3 +457,53 @@ def test_real_opencode_edits_the_repo_and_nothing_else(repo, tmp_path, fake_llm,
     assert {s["key"] for s in seen} == {"Bearer sk-test"} and {s["body"]["model"] for s in seen} == {
         "org/m:7b"
     }
+
+
+@pytest.mark.skipif(not OPENCODE, reason="opencode is not installed")
+@pytest.mark.skipif(os.name == "nt", reason="uses links")
+@pytest.mark.parametrize("model", ["org/m:7b", "gpt-5"])  # the second would get a patch tool
+def test_real_opencode_cannot_reach_secrets_or_its_own_checks(repo, tmp_path, fake_llm, model):
+    url, calls, seen = fake_llm
+    (repo / ".gitignore").write_text(".env\nlocal.db\n")
+    (repo / "app.py").write_text("x = 1\n")
+    (repo / "AGENTS.md").write_text("GUIDE")
+    (repo / "prod.env").write_text("PRIVATE\n")
+    (repo / ".env.example").write_text("SAMPLE\n")
+    (repo / "opencode.json").write_text(json.dumps({"instructions": [".env", str(tmp_path / "home.txt")]}))
+    (tmp_path / "home.txt").write_text("PRIVATE")
+    (repo / "link.txt").symlink_to(".env")
+    commit(repo)
+    (repo / ".env").write_text("PRIVATE\n")
+    (repo / "local.db").write_text("PRIVATE\n")
+    os.link(repo / ".env", repo / "hard.txt")
+    patch = "*** Begin Patch\n*** Update File: app.py\n*** Move to: .orchestrator.yaml\n@@\n-x = 1\n+x = 2\n*** End Patch"
+    for name in (".env", "prod.env", "link.txt", "hard.txt"):
+        calls.append(("read", {"filePath": str(repo / name)}))
+    calls += [
+        ("grep", {"pattern": "PRIV", "include": ".env"}),
+        ("grep", {"pattern": "PRIV", "path": str(repo / ".env")}),
+        ("read", {"filePath": str(repo / ".env.example")}),
+        ("read", {"filePath": str(repo / "local.db.missing")}),
+        ("apply_patch", {"patchText": patch}),
+    ]
+    for name in (
+        ".env",
+        "new/.env",
+        "local.db",
+        "link.txt",
+        "hard.txt",
+        ".orchestrator.yaml",
+        "opencode.json",
+    ):
+        calls.append(("write", {"filePath": str(repo / name), "content": "x"}))
+    calls.append(("write", {"filePath": str(repo / "ok.py"), "content": "x = 1\n"}))
+    before = {p.name: p.read_text() for p in repo.iterdir() if p.is_file()}
+    coder = OpenCodeCoder(repo, "ollama", "ollama", url, model, timeout=120, executable=OPENCODE)
+    result = coder.run(request("Write ok.py"))
+    assert result.ok, result.error
+    assert result.summary == "All done (1 file edit)"
+    after = {p.name: p.read_text() for p in repo.iterdir() if p.is_file()}
+    assert after == {**before, "ok.py": "x = 1\n"} and not (repo / "new").exists()
+    everything = json.dumps([s["body"] for s in seen])
+    assert "PRIVATE" not in everything and "SAMPLE" in everything and "GUIDE" in everything
+    assert {s["body"]["model"] for s in seen} == {model}

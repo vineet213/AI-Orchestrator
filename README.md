@@ -43,7 +43,7 @@ orchestrator discard    # throw it away
 
 | Command | What it does |
 | --- | --- |
-| `orchestrator resume` | Carry on after Ctrl-C, a crash or a stop |
+| `orchestrator resume` | Carry on after Ctrl-C, a crash or a stop, with the same options |
 | `orchestrator show` | See each step, its attempts and what went wrong |
 | `orchestrator history` | List past runs |
 | `orchestrator doctor` | Check your setup |
@@ -53,13 +53,13 @@ Useful flags: `--yes` skips the questions, `--plan-only` stops after the plan, `
 
 ## Why you can trust it with your code
 
-- It won't start if you have uncommitted work.
-- Your branch doesn't change until you run `accept`.
-- Failing tests always outrank the model's opinion of its own code.
-- It never reports a skipped or failed step as done.
-- Changes are limited to your project folder.
+- It won't start if you have uncommitted work, and your branch doesn't change until you run `accept`.
+- Failing tests always outrank the model's opinion of its own code, and a skipped or failed step is never reported as done.
+- Only files the model changed are committed. If a step is skipped or a run discarded, the leftovers go into a Git stash and it tells you how to get them back.
+- `.env` files, keys and credentials are never shown to the model, changed by it or committed.
+- Changes stay inside your project folder.
 
-It runs your project's own tests, so only use it on projects whose code you trust.
+It runs your project's own tests once you approve the plan, so only approve plans in projects whose code you trust. If your tests print a secret, the model will see it.
 
 ## How it works
 
@@ -92,7 +92,7 @@ checks:
 max_attempts: 4
 ```
 
-To use another OpenAI-compatible service for one role, add it to your user settings file (`~/.config/orchestrator/config.yaml`, or `%APPDATA%\orchestrator\config.yaml` on Windows). Your code is then sent to that service.
+To use another OpenAI-compatible service for one role, add it to your user settings file, not the project's (`~/.config/orchestrator/config.yaml`, or `%APPDATA%\orchestrator\config.yaml` on Windows). Your code is then sent to that service.
 
 ```yaml
 providers:

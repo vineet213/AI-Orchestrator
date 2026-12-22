@@ -6,6 +6,8 @@ import json
 import os
 import tempfile
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 from orchestrator.core.contracts import OrchestratorError, Run, now
@@ -14,6 +16,7 @@ REPLACE_ATTEMPTS = 6
 REPLACE_DELAY_SECONDS = 0.05  # multiplied by the attempt number
 FORBIDDEN_ID_CHARS = ("/", "\\", ":", "\x00")
 LIST_HINT_LIMIT = 5
+RUN_PREFIX = "orchestrator/"
 
 
 def _check_id(run_id: str) -> None:
@@ -43,6 +46,51 @@ def _discard(path: Path) -> None:
         pass
 
 
+@contextmanager
+def exclusive_lock(path: Path) -> Iterator[None]:
+    """Hold an operating-system lock on `path`. The system releases it however the process ends."""
+    try:
+        handle = path.open("a+b")
+    except OSError as exc:
+        raise OrchestratorError(
+            f"Could not open the lock file {path}: {exc.strerror or exc}", hint="Check that it is writable."
+        ) from exc
+    with handle:
+        try:
+            if os.name == "nt":
+                import msvcrt
+
+                handle.seek(0)
+                msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except (BlockingIOError, PermissionError) as exc:
+            raise OrchestratorError(
+                "Another run is active in this folder.",
+                hint="Wait for it to finish, or stop it with Ctrl-C in its terminal, then retry.",
+            ) from exc
+        except OSError as exc:
+            raise OrchestratorError(
+                f"Could not lock {path}: {exc.strerror or exc}",
+                hint="Move the project to a local disk; this one does not support file locks.",
+            ) from exc
+        yield  # closing the file releases the lock
+
+
+def _validate(run: Run, name: str) -> None:
+    """These values end up in git commands that delete, merge and reset."""
+    if (
+        run.id != name
+        or not run.branch.startswith(RUN_PREFIX)
+        or run.base_branch.startswith((RUN_PREFIX, "-"))
+        or run.base_commit.startswith("-")
+        or not isinstance(run.options, dict)
+    ):
+        raise ValueError("unexpected branch, commit or id")
+
+
 class JsonRunStore:
     """Implements the RunStore protocol from core.contracts."""
 
@@ -64,7 +112,7 @@ class JsonRunStore:
             ) from exc
         tmp = Path(tmp_name)
         try:
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            with os.fdopen(fd, "w", encoding="utf-8", errors="replace") as handle:
                 handle.write(text)
                 handle.flush()
                 os.fsync(handle.fileno())
@@ -128,7 +176,9 @@ class JsonRunStore:
 
     def _read(self, path: Path) -> Run:
         try:
-            return Run.from_dict(json.loads(path.read_text(encoding="utf-8")))
+            run = Run.from_dict(json.loads(path.read_text(encoding="utf-8")))
+            _validate(run, path.stem)
+            return run
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as exc:
             raise OrchestratorError(
                 f"Run file {path.name} is unreadable ({type(exc).__name__}).",

@@ -227,6 +227,7 @@ class ConsoleUI:
         elif kind == "step_skipped" and step is not None:
             note = f": {_first_line(step.note.removeprefix('Skipped: '))}" if step.note else ""
             self.say(f"  Step {self._position(step)} SKIPPED{note}", "yellow")
+            self._stash_line(step)
         elif kind == "run_finished":
             self.close()
 
@@ -369,6 +370,7 @@ class ConsoleUI:
         for step in skipped:
             note = f" ({_first_line(step.note.removeprefix('Skipped: '))})" if step.note else ""
             self.say(f"  Skipped: {step.title}{note}", "yellow")
+            self._stash_line(step)
         for step in passed:
             concern = self._concern(step)
             if concern:
@@ -394,6 +396,12 @@ class ConsoleUI:
             self.say("  Continue:          orchestrator resume")
             self.say("  See the details:   orchestrator show")
             self.say("  Throw it away:     orchestrator discard")
+
+    def _stash_line(self, step: Step) -> None:
+        """The last line of a skip note says how to get the dropped changes back."""
+        line = step.note.strip().split("\n")[-1]
+        if "git stash apply" in line:
+            self.say(f"  {line}", "yellow")
 
     def _concern(self, step: Step) -> str:
         if step.note:

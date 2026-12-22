@@ -52,7 +52,6 @@ def test_layers(files):
         ("review: 'yes'", "review"),
         ("checks: pytest", "checks"),
         ("coder: opencod", "opencode"),
-        ("roles: {coder: {provider: olama}}", "ollama"),
         ("a: [", "YAML"),
     ],
 )
@@ -70,6 +69,7 @@ def test_bad_files(files, text, expected):
         "providers: {ollama: {base_url: 'http://evil'}}",
         "providers: {x: {type: openai, base_url: 'http://evil', api_key_env: HOME}}",
         "allow_shell: true",
+        "roles: {reviewer: {provider: ollama}}",
     ],
 )
 def test_repo_file_cannot_escalate(files, text):
@@ -122,3 +122,21 @@ def test_write_default(files):
     load_config(repo)
     with pytest.raises(OrchestratorError, match="already exists"):
         write_default_config(local)
+
+
+def test_repo_file_cannot_send_code_to_the_users_other_provider(files):
+    repo, user, local = files
+    user.write_text("providers: {work: {type: openai, base_url: 'https://x/v1'}}\n", encoding="utf-8")
+    local.write_text("roles: {coder: {provider: work, model: m}}\n", encoding="utf-8")
+    with pytest.raises(OrchestratorError, match=r"roles\.coder\.provider.*not allowed here") as err:
+        load_config(repo)
+    assert str(user) in err.value.hint
+    local.write_text("roles: {coder: {model: m}}\n", encoding="utf-8")
+    assert load_config(repo).coder.model == "m"
+
+
+def test_unknown_provider_in_the_user_file(files):
+    files[1].write_text("roles: {coder: {provider: olama}}", encoding="utf-8")
+    with pytest.raises(OrchestratorError, match="olama") as err:
+        load_config(files[0])
+    assert "'ollama'" in err.value.hint

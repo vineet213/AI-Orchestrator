@@ -106,3 +106,31 @@ def test_keyboard_interrupt_kills_the_tree_and_propagates(tmp_path):
     with pytest.raises(KeyboardInterrupt):
         run_process(f"sleep 60 & echo $! > {pidfile}; wait", tmp_path, 30)
     assert gone(int(pidfile.read_text()))
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX signals")
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_a_stopped_process_may_clean_up_first(tmp_path, interrupt):
+    lock = tmp_path / "index.lock"
+    code = (
+        "import signal,sys,time,pathlib;p=pathlib.Path('index.lock');"
+        "signal.signal(signal.SIGTERM,lambda *a:(p.unlink(),sys.exit(1)));p.touch();time.sleep(60)"
+    )
+    if interrupt:
+        threading.Timer(1.5, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
+        with pytest.raises(KeyboardInterrupt):
+            run_process([PY, "-c", code], tmp_path, 30)
+    else:
+        assert run_process([PY, "-c", code], tmp_path, 1.5).timed_out
+    assert not lock.exists()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="needs POSIX signals")
+def test_a_process_that_ignores_the_request_is_killed(tmp_path):
+    code = (
+        "import os,signal,time;signal.signal(signal.SIGTERM,signal.SIG_IGN);"
+        "print(os.getpid(),flush=True);time.sleep(60)"
+    )
+    start = time.monotonic()
+    result = run_process([PY, "-c", code], tmp_path, 1.5)
+    assert result.timed_out and gone(int(result.stdout)) and time.monotonic() - start < 10

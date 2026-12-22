@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 import pytest
 
 from orchestrator.agents.planner import Planner
@@ -86,3 +88,68 @@ def test_review_unusable(reply):
 def test_review_provider_error():
     result, _ = review(OrchestratorError("down"))
     assert result.approved is None and "down" in result.feedback
+
+
+@pytest.mark.parametrize(
+    ("title", "detail"),
+    [
+        ("Install Flask", "Use pip: `pip install Flask`"),
+        ("Step 1: Install Flask and Flask-SQLAlchemy using pip", ""),
+        ("Install necessary dependencies", "Run pip install -r requirements.txt"),
+        ("**Create a virtual environment**", "Create a venv and run source venv/bin/activate"),
+        ("Set up the development environment", "Install Python and Flask."),
+        ("Create a project directory", "mkdir todo-api && cd todo-api"),
+        ("Initialize a git repository", ""),
+        ("Run the tests", "Run pytest tests/test_app.py to see that everything passes."),
+        ("Run the Flask application", "Run `python app.py`"),
+        ("Test the API endpoints using curl", ""),
+        ("Test the API", "Use Postman to test the endpoints."),
+    ],
+)
+def test_plan_drops_steps_that_change_no_files(title, detail):
+    reply = json.dumps({"steps": [{"title": title, "detail": detail}, {"title": "Create app.py"}]})
+    assert [s.title for s in Planner(Scripted(reply)).plan("t", "")] == ["Create app.py"]
+
+
+@pytest.mark.parametrize(
+    ("title", "detail"),
+    [
+        ("Install Flask", "Add Flask to requirements.txt"),
+        ("Set up the Flask app", ""),
+        ("Set up project structure", "Create app.py and requirements.txt"),
+        ("Set up a virtual environment and create app.py", ""),
+        ("Test the API", "Write tests in test_app.py"),
+        ("Test the API endpoints", "Add tests for each endpoint."),
+        ("Run the server on port 8080", ""),
+        ("Run the tests in CI", ""),
+        ("Verify the API key", ""),
+        ("Create a folder component", ""),
+    ],
+)
+def test_plan_keeps_steps_that_do(title, detail):
+    reply = json.dumps({"steps": [{"title": title, "detail": detail}]})
+    assert [s.title for s in Planner(Scripted(reply)).plan("t", "")] == [title]
+
+
+HUNK = "index 1..2 100644\n--- x\n+++ y\n@@ -1 +1 @@\n-old\n+PRIVATE\n"
+
+
+@pytest.mark.parametrize(
+    "names",
+    [
+        "a/.env b/.env",
+        "a/my app/.env b/my app/.env",
+        "a/.env b/settings.txt",
+        "a/settings.txt b/.env",
+        '"a/caf\\303\\251/id_rsa\\303\\251" "b/caf\\303\\251/id_rsa\\303\\251"',
+        "a/.orchestrator.yaml b/.orchestrator.yaml",
+    ],
+)
+def test_review_does_not_show_secret_files(names):
+    good = "diff --git a/.env.example b/.env.example\n" + HUNK.replace("PRIVATE", "PUBLIC")
+    diff = f"Changed files:\n  M x\n\n{good}diff --git {names}\n{HUNK}{good}"
+    provider = Scripted('{"approved": true, "feedback": ""}')
+    run = Run("id", "task", "main", "abc", "orchestrator/id", steps=[Step(1, "one")])
+    Reviewer(provider).review(run, run.steps[0], diff, [])
+    prompt = provider.calls[0][1].content
+    assert "PRIVATE" not in prompt and prompt.count("PUBLIC") == 2 and "content hidden" in prompt

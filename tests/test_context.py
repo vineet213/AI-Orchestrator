@@ -1,11 +1,14 @@
 from __future__ import annotations
 
+import importlib.util
+import os
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
-from orchestrator.workspace import context
+from orchestrator.workspace import context, files
 from orchestrator.workspace.context import build_context
 
 
@@ -16,7 +19,7 @@ def write(root: Path, rel: str, text: str = "x\n") -> None:
 
 
 def no_git(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(context.shutil, "which", lambda name: None)
+    monkeypatch.setattr(files.shutil, "which", lambda name: None)
 
 
 def git(repo: Path, *args: str) -> None:
@@ -72,7 +75,7 @@ def test_fallback_walk_skips_dependency_and_build_folders(
 
 
 def test_git_listing_includes_untracked_but_not_ignored(tmp_path: Path) -> None:
-    if context.shutil.which("git") is None:
+    if files.shutil.which("git") is None:
         pytest.skip("git is not installed")
     git(tmp_path, "init", "-q")
     write(tmp_path, ".gitignore", "*.log\n")
@@ -193,7 +196,14 @@ def test_pyproject_dependencies_use_names_only(tmp_path: Path, monkeypatch: pyte
 
 def test_pyproject_dependencies_without_tomllib(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     no_git(monkeypatch)
-    monkeypatch.setattr(context, "_tomllib", None)
+    toml = pytest.importorskip("tomllib")  # Python 3.10 takes this path in every other test
+    monkeypatch.setitem(sys.modules, "tomllib", None)
+    monkeypatch.setitem(sys.modules, "tomli", toml)
+    source = Path(context.__file__)
+    spec = importlib.util.spec_from_file_location("context_on_310", source)
+    module = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "context_on_310", module)
+    spec.loader.exec_module(module)
     write(
         tmp_path,
         "pyproject.toml",
@@ -201,7 +211,7 @@ def test_pyproject_dependencies_without_tomllib(tmp_path: Path, monkeypatch: pyt
         "[tool.ruff]\nline-length = 110\n",
     )
 
-    result = build_context(tmp_path)
+    result = module.build_context(tmp_path)
 
     assert "pyproject.toml dependencies: httpx, pyyaml" in result
 
@@ -282,3 +292,44 @@ def test_small_repo_is_not_truncated(tmp_path: Path, monkeypatch: pytest.MonkeyP
 
     assert "truncated" not in result
     assert result.endswith("a.py")
+
+
+needs_links = pytest.mark.skipif(os.name == "nt", reason="links need extra rights on Windows")
+
+
+@needs_links
+@pytest.mark.parametrize("target", ["../outside.md", ".env", "ignored.txt"])
+def test_readme_link_to_something_private_is_not_read(tmp_path: Path, target: str) -> None:
+    repo = tmp_path / "repo"
+    write(tmp_path, "outside.md", "PRIVATE\n")
+    write(repo, ".env", "PRIVATE\n")
+    write(repo, "ignored.txt", "PRIVATE\n")
+    write(repo, ".gitignore", "ignored.txt\n")
+    write(repo, "readme.txt", "PLAIN\n")
+    (repo / "README.md").symlink_to(target)
+    git(repo, "init", "-q")
+
+    result = build_context(repo)
+
+    assert "PRIVATE" not in result
+    assert "PLAIN" in result
+
+
+@needs_links
+def test_hard_link_to_a_secret_is_not_read(tmp_path: Path) -> None:
+    write(tmp_path, ".env", "PRIVATE\n")
+    os.link(tmp_path / ".env", tmp_path / "README.md")
+
+    assert "PRIVATE" not in build_context(tmp_path)
+
+
+@pytest.mark.skipif(sys.platform != "linux", reason="other systems refuse such names")
+def test_file_name_that_is_not_utf8(tmp_path: Path) -> None:
+    git(tmp_path, "init", "-q")
+    write(tmp_path, "a.py")
+    (tmp_path / os.fsdecode(b"caf\xe9.txt")).write_text("x")
+
+    result = build_context(tmp_path)
+
+    result.encode("utf-8")
+    assert "caf?.txt" in result

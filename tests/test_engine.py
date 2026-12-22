@@ -49,6 +49,7 @@ class FakeWorkspace:
         self.branches = {"main": "c0"}
         self.branch = "main"
         self.files = {"README": "hi"}
+        self.stashes: list[dict[str, str]] = []
 
     def ensure_ready(self) -> None:
         if not self.is_clean():
@@ -83,19 +84,33 @@ class FakeWorkspace:
         old = self.commits[self.head()]
         return [f for f in {*old, *self.files} if old.get(f) != self.files.get(f)]
 
-    def diff(self, max_chars: int = 24000) -> str:
-        return "\n".join(f"{f}: {self.files.get(f)}" for f in sorted(self.changed_files()))[:max_chars]
+    def snapshot(self) -> dict[str, str]:
+        return {f: self.files.get(f, "deleted") for f in self.changed_files()}
 
-    def commit(self, message: str) -> str:
+    def diff(self, max_chars: int = 24000, paths: list[str] | None = None) -> str:
+        shown = set(self.changed_files()).intersection(paths if paths is not None else self.changed_files())
+        return "\n".join(f"{f}: {self.files.get(f)}" for f in sorted(shown))[:max_chars]
+
+    def commit(self, message: str, paths: list[str] | None = None) -> str:
         self.fuse.tick()
         assert self.branch.startswith("orchestrator/")
-        assert not self.is_clean(), "nothing to commit"
+        assert paths and set(paths) <= set(self.changed_files())
         name = f"c{len(self.commits)}"
-        self.commits[name] = dict(self.files)
+        tree = dict(self.commits[self.head()])
+        for path in paths:
+            tree.pop(path, None)
+            if path in self.files:
+                tree[path] = self.files[path]
+        self.commits[name] = tree
         self.messages[name] = message
         self.branches[self.branch] = name
         self.fuse.tick()
         return name
+
+    def stash_changes(self, message: str) -> str:
+        self.fuse.tick()
+        self.stashes.append(dict(self.files))
+        return f"stash{len(self.stashes)}"
 
     def reset_changes(self) -> None:
         self.fuse.tick()
@@ -586,8 +601,8 @@ def crash_after_commit(h: Harness) -> None:
     """Die between `git commit` and the save that records it."""
     commit = h.ws.commit
 
-    def dying(message: str) -> str:
-        commit(message)
+    def dying(message: str, paths: list[str]) -> str:
+        commit(message, paths)
         h.ws.commit = commit  # type: ignore[method-assign]
         raise Kill
 
@@ -606,7 +621,7 @@ def test_commit_without_save_is_recognised(h: Harness) -> None:
 def test_accepted_work_is_rechecked_not_recoded(h: Harness) -> None:
     commit = h.ws.commit
 
-    def failing(message: str) -> str:
+    def failing(message: str, paths: list[str]) -> str:
         h.ws.commit = commit  # type: ignore[method-assign]
         raise OrchestratorError("index locked")
 
@@ -617,6 +632,171 @@ def test_accepted_work_is_rechecked_not_recoded(h: Harness) -> None:
     run = h.resume()
     assert_complete(h, run, {"a": "xx", "b": "x"})
     assert "Check failed" in h.coder.requests[1].feedback
+
+
+# ---------------------------------------------------------------- the user works in the same folder
+
+
+def user_edits(h: Harness, **files: str) -> Callable[[], bool]:
+    """A check during which the user saves some files of their own."""
+
+    def check() -> bool:
+        if h.coder.requests:
+            h.ws.files.update(files)
+        return True
+
+    return check
+
+
+def test_only_the_coders_files_are_committed(h: Harness) -> None:
+    h.checker.default = user_edits(h, mine="idea", README="my words")
+    run = h.start()
+    assert run.status == RunStatus.COMPLETED
+    assert h.ws.commits[h.ws.head()] == {"README": "hi", "a": "x", "b": "x"}
+    assert h.ws.files["mine"] == "idea" and h.ws.files["README"] == "my words"
+    assert [s.attempts[0].changed_files for s in run.steps] == [["a"], ["b"]]
+
+
+def test_leftovers_are_not_taken_for_the_coders_work(h: Harness) -> None:
+    h.checker.default = user_edits(h, mine="idea")
+    h.coder.script = [h.coder.write, idle]
+    second = h.start().steps[1]
+    assert "Nothing changed" in second.attempts[0].problem and len(second.attempts) == 2
+
+
+def test_deletions_and_renames_are_committed(h: Harness) -> None:
+    def rename(_: CodeRequest) -> None:
+        h.ws.files["NEW"] = h.ws.files.pop("README")
+
+    h.coder.script = [rename]
+    h.start()
+    assert h.ws.commits["c1"] == {"NEW": "hi"} and h.ws.is_clean()
+
+
+def test_secrets_are_never_committed(h: Harness) -> None:
+    def write(request: CodeRequest) -> None:
+        h.coder.write(request)
+        h.ws.files[".env"] = "KEY=1"
+
+    h.coder.script = [write]
+    run = h.start()
+    assert run.status == RunStatus.COMPLETED and h.ws.files[".env"] == "KEY=1"
+    assert ".env" not in h.ws.commits[h.ws.head()]
+    assert ".env" in run.steps[0].note and run.steps[1].note == ""
+
+
+def test_a_step_that_only_writes_secrets_does_not_pass() -> None:
+    h = Harness(("a",), max_attempts=1)
+    h.coder.script = [lambda _: h.ws.files.update({".env": "KEY=1"})]
+    h.ui.decisions = [Decision.STOP]
+    run = h.start()
+    assert run.status == RunStatus.PAUSED and "secrets" in h.ui.problems[0] and not h.ws.messages
+
+
+@pytest.mark.parametrize("during", ["coder", "checks", "review", "prompt"])
+def test_switching_branches_mid_run_pauses(during: str) -> None:
+    h = Harness(max_attempts=1)
+
+    def switch() -> None:
+        h.ws.branch = "main"  # like git, takes uncommitted changes along
+
+    def coder(request: CodeRequest) -> None:
+        h.coder.write(request)
+        if during == "coder":
+            switch()
+
+    def check() -> bool:
+        if h.coder.requests and during == "checks":
+            switch()
+        return not (h.coder.requests and during == "prompt")
+
+    def failed(*args: Any) -> Decision:
+        switch()
+        return Decision.SKIP
+
+    def review(*args: Any) -> Review:
+        if during == "review":
+            switch()
+        return Review(True)
+
+    assert h.reviewer
+    h.coder.script, h.checker.default = [coder], check
+    h.reviewer.review = review  # type: ignore[method-assign]
+    h.ui.step_failed = failed  # type: ignore[method-assign]
+    with pytest.raises(OrchestratorError) as error:
+        h.start()
+    run = h.saved()
+    assert run.branch in error.value.message and f"git switch {run.branch}" in error.value.hint
+    assert run.status == RunStatus.PAUSED and h.ws.branches["main"] == "c0" and h.ws.files["a"] == "x"
+
+    h.ws.branch, during = run.branch, ""
+    assert_complete(h, h.resume(), {"a": "xx", "b": "x"})
+
+
+def test_skip_keeps_a_copy() -> None:
+    h = Harness(max_attempts=1)
+    failing_until(h, 1)
+
+    def failed(*args: Any) -> Decision:
+        h.ws.files["mine"] = "idea"
+        return Decision.SKIP
+
+    h.ui.step_failed = failed  # type: ignore[method-assign]
+    run = h.start()
+    assert h.ws.stashes == [{"README": "hi", "a": "x", "mine": "idea"}]
+    assert run.steps[0].note.endswith("git stash apply stash1")
+
+
+def test_skipping_an_idle_step_leaves_the_users_files_alone() -> None:
+    h = Harness(max_attempts=1)
+    h.checker.default = user_edits(h, mine="idea")
+    h.coder.script = [h.coder.write, idle]
+    h.ui.decisions = [Decision.SKIP]
+    assert h.start().status == RunStatus.COMPLETED
+    assert h.ws.files["mine"] == "idea" and not h.ws.stashes
+
+
+def test_work_from_a_killed_coder_is_still_the_coders(h: Harness) -> None:
+    def dies(request: CodeRequest) -> None:
+        h.ws.files["a"] = "x"
+        raise Kill
+
+    h.coder.script = [dies, idle]
+    with pytest.raises(Kill):
+        h.start()
+    h.ws.files["a"] = "x"
+    assert_complete(h, h.resume())
+
+
+# ---------------------------------------------------------------- input and options
+
+
+def test_strange_characters_in_a_plan_are_cleaned(h: Harness) -> None:
+    h.planner.titles = ["bad\ud800\x00 title\x1b", "\x00"]
+    run = h.start()
+    assert [s.title for s in run.steps] == ["bad? title", "Step 2"]
+    "".join(h.run_commits()).encode()
+
+
+def test_options_are_saved_and_the_marker_is_not_left_behind(h: Harness) -> None:
+    run = h.engine.start("task", {"max_attempts": 5})
+    assert run.options == h.saved().options == {"max_attempts": 5}
+
+
+def test_a_run_cannot_start_from_another_run(h: Harness) -> None:
+    h.start()
+    with pytest.raises(OrchestratorError) as error:
+        h.start()
+    assert "accept" in error.value.hint and len(h.store.data) == 1
+
+
+def test_checks_are_probed_only_after_approval(h: Harness) -> None:
+    order: list[str] = []
+    h.checker.prepare = lambda: order.append("prepare")  # type: ignore[attr-defined]
+    h.checker.default = lambda: not order.append("run")
+    h.ui.approve = lambda run: order.append("approve") or run.steps
+    h.start()
+    assert order[:3] == ["approve", "prepare", "run"]
 
 
 # ---------------------------------------------------------------- crash everywhere

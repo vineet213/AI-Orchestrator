@@ -13,10 +13,13 @@ from typing import Any
 from orchestrator.coders.builtin import describe_request
 from orchestrator.core.contracts import CodeRequest, CodeResult, OrchestratorError
 from orchestrator.process import run_process
+from orchestrator.protect import _INTERNAL_FILES, _SAFE, _SECRET, is_protected, is_secret
+from orchestrator.workspace.files import FileRules, ignored_paths, protected_files
 
 _AGENT = "orchestrator"
 _EDIT_TOOLS = {"write", "edit", "multiedit", "patch", "apply_patch"}
 _SUMMARY_LIMIT = 2000
+_MAX_IGNORED = 100  # the rules travel in an environment variable, which Windows limits to 32 KB
 _INSTRUCTIONS = (
     "Do the current step by editing the files in this repository with your tools. Do only that step. "
     "Do not commit. Checks are run for you afterwards. Finish with one or two sentences on what you changed."
@@ -46,6 +49,9 @@ class OpenCodeCoder:
         if provider_type == "ollama" and not self.base_url.endswith("/v1"):
             self.base_url += "/v1"
         self.model = model
+        # OpenCode gives "gpt-" models a patch tool that can move a file onto a forbidden path unasked,
+        # so it gets another name for them. The `model` option puts the real one back in each request.
+        self.model_key = model.replace("gpt-", "gpt_")
         self.api_key_env = api_key_env
         self.timeout = timeout
         self.allow_shell = allow_shell
@@ -59,7 +65,7 @@ class OpenCodeCoder:
             )
 
     def run(self, request: CodeRequest) -> CodeResult:
-        full_model = f"{self.provider_id}/{self.model}"
+        full_model = f"{self.provider_id}/{self.model_key}"
         result = run_process(
             [
                 *(self.executable, "run", "--format", "json", "--agent", _AGENT),
@@ -69,8 +75,11 @@ class OpenCodeCoder:
             timeout=self.timeout,
             stdin=f"{_INSTRUCTIONS}\n\n{describe_request(request)}\n",
             env={
-                "OPENCODE_CONFIG_CONTENT": json.dumps(self.config()),
+                "OPENCODE_CONFIG_CONTENT": json.dumps(self.config(), separators=(",", ":")),
                 "OPENCODE_DISABLE_AUTOUPDATE": "1",
+                # The repo's opencode.json and .opencode could load plugins or put any file in the prompt,
+                # and the model could write them for the next step.
+                "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
                 "OPENCODE_DISABLE_MODELS_FETCH": "1",  # we define the model, so no need to go online
             },
         )
@@ -90,8 +99,10 @@ class OpenCodeCoder:
         options = {"baseURL": self.base_url}
         if self.api_key_env:
             options["apiKey"] = f"{{env:{self.api_key_env}}}"  # OpenCode reads the variable itself
-        full_model = f"{self.provider_id}/{self.model}"
-        permission = self._permissions()
+        full_model = f"{self.provider_id}/{self.model_key}"
+        model: dict[str, Any] = {"name": self.model}
+        if self.model_key != self.model:
+            model["options"] = {"model": self.model}
         return {
             "$schema": "https://opencode.ai/config.json",
             "share": "disabled",
@@ -104,28 +115,44 @@ class OpenCodeCoder:
                     "npm": "@ai-sdk/openai-compatible",
                     "name": self.provider_name,
                     "options": options,
-                    "models": {self.model: {"name": self.model}},
+                    "models": {self.model_key: model},
                 }
             },
-            "permission": permission,
-            # The repo's own opencode.json is merged with this and could allow the shell again.
+            "instructions": self._instructions(),
+            # The user's own config is merged with this and could allow the shell again.
             # An agent that only we define is applied last, so its rules win.
-            "agent": {_AGENT: {"mode": "primary", "description": "One step", "permission": permission}},
+            "permission": {"*": "deny"},
+            "agent": {
+                _AGENT: {"mode": "primary", "description": "One step", "permission": self._permissions()}
+            },
         }
 
+    def _instructions(self) -> list[str]:
+        """The repo's guide for agents, which OpenCode skips along with the project config."""
+        rules = FileRules(self.repo)
+        for name in ("AGENTS.md", "CLAUDE.md", "CONTEXT.md"):
+            path = rules.root / name
+            if path.is_file() and rules.may_read(name):
+                return [str(path)]
+        return []
+
     def _permissions(self) -> dict[str, Any]:
-        # The last matching rule wins, so the general ones come first.
-        edit = {"*": "allow"}
-        git_spellings = ["." + "".join(c) for c in product("gG", "iI", "tT")]  # macOS ignores case
-        for name in [*git_spellings, ".orchestrator"]:
-            for pattern in (name, f"{name}/*", f"*/{name}", f"*/{name}/*"):
-                edit[pattern] = "deny"
-        for link in _links_out(self.repo):  # OpenCode does not follow links when it checks a path
-            edit[link] = edit[f"{link}/*"] = "deny"
+        files = {"*": "allow", **_name_rules()}
+        for path in _blocked_paths(self.repo):
+            files[path] = files[f"{path}/*"] = "deny"
+        ignored = {
+            pattern: "deny"
+            for path in ignored_paths(self.repo)[:_MAX_IGNORED]
+            for pattern in (path, path + "*")
+        }
+        # A search can be told to look into ignored files, and rules cannot limit it to some files.
+        secrets = any(map(is_secret, protected_files(self.repo)))
         return {
             "*": "deny",
-            **dict.fromkeys(("read", "glob", "grep", "list", "todowrite", "skill", "invalid"), "allow"),
-            "edit": edit,
+            **dict.fromkeys(("glob", "list", "todowrite", "skill", "invalid"), "allow"),
+            "grep": "deny" if secrets else "allow",
+            "read": files,
+            "edit": {**files, **ignored},  # git could not bring these back
             "bash": "allow" if self.allow_shell else "deny",
             "webfetch": "deny",
             "websearch": "deny",
@@ -134,20 +161,39 @@ class OpenCodeCoder:
         }
 
 
-def _links_out(repo: Path) -> list[str]:
-    root = repo.resolve()
+def _name_rules() -> dict[str, str]:
+    """`orchestrator.protect` as OpenCode patterns, where * also matches slashes.
+
+    The last matching rule wins. macOS ignores case but the patterns do not, hence the spellings."""
+    rules = {}
+    for name in _SECRET:
+        for spelling in (name, name.upper()):
+            rules[spelling] = rules[f"*/{spelling}"] = "deny"
+    for ending in _SAFE:
+        rules[f"*{ending}"] = "allow"
+    git_spellings = ["." + "".join(c) for c in product("gG", "iI", "tT")]
+    for name in [*git_spellings, ".orchestrator", ".ORCHESTRATOR"]:
+        for pattern in (name, f"{name}/*", f"*/{name}", f"*/{name}/*"):
+            rules[pattern] = "deny"
+    for name in sorted(_INTERNAL_FILES):
+        for spelling in (name, name.upper()):
+            rules[spelling] = rules[f"*/{spelling}"] = "deny"
+    return rules
+
+
+def _blocked_paths(repo: Path) -> list[str]:
+    """Links that leave the repo or lead to a protected file, which OpenCode does not follow when it
+    checks a path, and other names of protected files."""
+    rules = FileRules(repo)
     found = []
-    for folder, folders, names in os.walk(root):
+    for folder, folders, names in os.walk(rules.root):
         for name in folders + names:
             path = Path(folder, name)
-            if not path.is_symlink():
-                continue
-            try:
-                inside = path.resolve().relative_to(root)
-            except (ValueError, OSError, RuntimeError):
-                inside = None
-            if inside is None or {".git", ".orchestrator"} & set(inside.parts):
-                found.append(path.relative_to(root).as_posix())
+            relative = path.relative_to(rules.root).as_posix()
+            if is_protected(relative):
+                continue  # its name is enough
+            if (path.is_symlink() or name in names) and not rules.may_read(relative):
+                found.append(relative)
         folders[:] = [
             f for f in folders if f not in (".git", ".orchestrator", "node_modules", ".venv", "venv")
         ]

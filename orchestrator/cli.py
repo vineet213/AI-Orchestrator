@@ -16,10 +16,11 @@ from typer.core import TyperGroup
 from orchestrator import __version__
 from orchestrator import app as wiring
 from orchestrator.core.contracts import OrchestratorError, Run, RunStatus
+from orchestrator.protect import is_secret
 from orchestrator.ui import ConsoleUI
 
 COMMANDS = ("run", "resume", "history", "show", "accept", "discard", "doctor", "init")
-_VALUE_OPTIONS = {"-m", "--model", "--check", "--coder", "--max-attempts", "-C", "--repo"}
+_VALUE_OPTIONS = {"-m", "--model", "--check", "--coder", "--max-attempts", "-C", "--repo", "--into"}
 _ROOT_FLAGS = {"--version", "--help"}
 RESUMABLE = (RunStatus.PLANNED, RunStatus.RUNNING, RunStatus.PAUSED, RunStatus.FAILED)
 FINISHED = (RunStatus.ACCEPTED, RunStatus.DISCARDED)
@@ -88,6 +89,9 @@ NoChecks = Annotated[bool, typer.Option("--no-checks", help="Run no test command
 NoReview = Annotated[bool, typer.Option("--no-review", help="Skip the model review.")]
 CoderName = Annotated[str | None, typer.Option("--coder", help="auto, opencode or builtin.")]
 MaxAttempts = Annotated[int | None, typer.Option("--max-attempts", min=1, help="Tries per step.")]
+Into = Annotated[
+    str | None, typer.Option("--into", help="Branch to end up on, if the original was renamed or deleted.")
+]
 RunId = Annotated[str | None, typer.Argument(help="Run id or the start of one (default: latest).")]
 
 
@@ -183,7 +187,7 @@ def _ensure_repo(start: Path, ui: ConsoleUI) -> Path:
         ui.say(f"  {name}")
     if len(files) > 20:
         ui.say(f"  ... and {len(files) - 20} more")
-    secrets = [name for name in files if wiring.looks_secret(name)]
+    secrets = [name for name in files if is_secret(name)]
     if secrets:
         ui.say("WARNING: these look like they contain passwords or keys:", "bold red")
         for name in secrets[:20]:
@@ -199,6 +203,13 @@ def _ensure_repo(start: Path, ui: ConsoleUI) -> Path:
     return wiring.find_repo(start)
 
 
+def _list(ui: ConsoleUI, items: list[str]) -> None:
+    for item in items[:20]:
+        ui.say(f"  {item}")
+    if len(items) > 20:
+        ui.say(f"  ... and {len(items) - 20} more")
+
+
 def _finish(ui: ConsoleUI, repo: Path, run: Run) -> None:
     ui.close()
     if run.status == RunStatus.DISCARDED:  # the plan was not approved
@@ -209,6 +220,10 @@ def _finish(ui: ConsoleUI, repo: Path, run: Run) -> None:
         ui.say("Paused. Continue with: orchestrator resume", "yellow")
         raise typer.Exit(130)
     ui.summary(run, wiring.diffstat(repo, run.base_commit, run.branch))
+    leftovers = wiring.make_workspace(repo).changed_files()
+    if leftovers and run.status == RunStatus.COMPLETED:
+        ui.say("\nNot committed (not made by the coder, or looks like a secret):", "yellow")
+        _list(ui, leftovers)
     if run.status != RunStatus.COMPLETED:
         raise typer.Exit(1)
 
@@ -259,11 +274,12 @@ def run_command(
         config = wiring.load_config(root, overrides)
         branch = wiring.git(root, "branch", "--show-current").stdout.strip()
         if branch.startswith("orchestrator/") and not plan_only:
-            ui.say(
-                f"Note: you are on {branch}, so this builds on that earlier run. "
-                "To avoid that, stop now and run `orchestrator accept` or `orchestrator discard`.",
-                "yellow",
+            raise OrchestratorError(
+                f"You are on {branch}, which belongs to an earlier run.",
+                "run `orchestrator accept` or `orchestrator discard`, or `git switch` to your own branch",
             )
+        if not plan_only:
+            ctx.with_resource(wiring.run_lock(root))
         ui.activity("Checking git and models")
         prepared = wiring.preflight(root, config, require_clean=not plan_only, plan_only=plan_only)
         ui.close()
@@ -279,7 +295,7 @@ def run_command(
         state["earlier"] = {r.id for r in wiring.make_store(root).list()}
         state["repo"] = root
         engine = wiring.build_engine(prepared, ui)
-        _finish(ui, root, engine.start(text))
+        _finish(ui, root, engine.start(text, overrides))
 
 
 @app.command()
@@ -301,14 +317,17 @@ def resume(
         overrides = _overrides(model, coder, check, no_checks, no_review, max_attempts)
         if not (ui.interactive or yes):
             raise OrchestratorError("There is no terminal to ask you questions.", "add --yes")
-        root = wiring.find_repo((repo or Path.cwd()).resolve())
-        run = _pick(wiring.make_store(root), run_id, RESUMABLE, "resume")
+        root, store = _open(repo)
+        ctx.with_resource(wiring.run_lock(root))
+        run = _pick(store, run_id, RESUMABLE, "resume")
         if run.status not in RESUMABLE:
             raise OrchestratorError(
                 f"Run {run.id} is {run.status.value}, so there is nothing to resume.",
                 "orchestrator history",
             )
-        config = wiring.load_config(root, overrides)
+        run.options = {**run.options, **overrides}
+        saved = {key: value for key, value in run.options.items() if not key.startswith("_")}
+        config = wiring.load_config(root, saved)
         ui.say(f"Resuming: {run.task}", "bold")
         ui.activity("Checking models")
         prepared = wiring.preflight(root, config, require_clean=False)
@@ -330,6 +349,29 @@ def _pick(store: Any, run_id: str | None, wanted: tuple[RunStatus, ...], verb: s
 def _open(repo: Path | None) -> tuple[Path, Any]:
     root = wiring.find_repo((repo or Path.cwd()).resolve())
     return root, wiring.make_store(root)
+
+
+def _target(root: Path, run: Run, into: str | None, command: str) -> str:
+    """The branch to end up on: where the run started, unless the user names another."""
+    branch = into or run.base_branch
+    if branch.startswith("orchestrator/"):
+        raise OrchestratorError(f"{branch} belongs to a run.", "give --into one of your own branches")
+    if not wiring.branch_exists(root, branch):
+        started = "" if into else " This run started from it, so it was probably renamed or deleted."
+        raise OrchestratorError(
+            f"The branch {branch} does not exist.{started}",
+            f"orchestrator {command} {run.id} --into BRANCH   (see `git branch` for the names)",
+        )
+    return branch
+
+
+def _set_aside(workspace: Any, run: Run) -> str:
+    """Stash everything uncommitted on the run's branch. Returns the stash, or "" if it was clean."""
+    if workspace.is_clean():
+        return ""
+    saved = workspace.stash_changes(f"orchestrator: uncommitted changes on {run.branch}")
+    workspace.reset_changes()
+    return saved
 
 
 @app.command()
@@ -359,12 +401,14 @@ def accept(
     run_id: RunId = None,
     yes: Yes = False,
     force: Annotated[bool, typer.Option("--force", help="Merge an unfinished run.")] = False,
+    into: Into = None,
     repo: Repo = None,
 ) -> None:
     """Merge a finished run into your branch."""
     ui = _make_ui(yes)
     with _guard(ctx, ui):
         root, store = _open(repo)
+        ctx.with_resource(wiring.run_lock(root))
         wanted = (RunStatus.COMPLETED,) + (RESUMABLE if force else ())
         if not run_id and not any(r.status in wanted for r in store.list()):
             raise OrchestratorError(
@@ -380,8 +424,21 @@ def accept(
                 "orchestrator resume, or accept it anyway with --force",
             )
         workspace = wiring.make_workspace(root)
-        workspace.ensure_ready()
-        workspace.merge_into(run.base_branch, run.branch)
+        target = _target(root, run, into, "accept")
+        if not wiring.branch_exists(root, run.branch):
+            raise OrchestratorError(f"The run's branch {run.branch} no longer exists.", "start a new run")
+        on_branch = workspace.current_branch() == run.branch
+        workspace.ensure_ready(allow_changes=on_branch)
+        saved = _set_aside(workspace, run) if on_branch else ""
+        try:
+            workspace.merge_into(target, run.branch)
+        finally:
+            if saved and workspace.restore_stash(saved):
+                ui.say("Your uncommitted changes were left as they were.")
+            elif saved:
+                ui.say("Your uncommitted changes no longer fit, so they were kept in a git stash.", "yellow")
+                ui.say(f"Get them back with: git stash apply {saved}", "yellow")
+        run.base_branch = target
         run.status = RunStatus.ACCEPTED
         store.save(run)
         ui.mark(True, f"Merged into {run.base_branch}: {run.task}")
@@ -391,32 +448,54 @@ def accept(
 
 
 @app.command()
-def discard(ctx: typer.Context, run_id: RunId = None, yes: Yes = False, repo: Repo = None) -> None:
+def discard(
+    ctx: typer.Context,
+    run_id: RunId = None,
+    yes: Yes = False,
+    force: Annotated[
+        bool, typer.Option("--force", help="With --yes: also drop commits you made on the run's branch.")
+    ] = False,
+    into: Into = None,
+    repo: Repo = None,
+) -> None:
     """Throw away a run and its branch."""
     ui = _make_ui(yes)
     with _guard(ctx, ui):
         root, store = _open(repo)
+        ctx.with_resource(wiring.run_lock(root))
         run = _pick(store, run_id, (RunStatus.COMPLETED, *RESUMABLE), "discard")
         if run.status in FINISHED:
             raise OrchestratorError(f"Run {run.id} was already {run.status.value}.", "orchestrator history")
         workspace = wiring.make_workspace(root)
         on_branch = workspace.current_branch() == run.branch
+        target = _target(root, run, into, "discard") if on_branch or into else ""
         leftovers = workspace.changed_files() if on_branch else []
+        has_branch = wiring.branch_exists(root, run.branch)
+        extra = wiring.unrecorded_commits(root, run) if has_branch else []
+        if extra:
+            ui.say(f"These commits on {run.branch} are not from the run and exist nowhere else:", "yellow")
+            _list(ui, extra)
+            if yes and not force:
+                raise OrchestratorError(
+                    "Discarding would lose those commits, so nothing was changed.",
+                    f"keep them with `git branch my-work {run.branch}`, or add --force to drop them",
+                )
         if not yes:
             if not ui.interactive:
                 raise OrchestratorError("Discarding needs a confirmation.", "add --yes")
             if leftovers:
-                ui.say("These unsaved changes on the run's branch will be lost:", "yellow")
-                for name in leftovers[:20]:
-                    ui.say(f"  {name}")
-            if not ui.confirm(f"Discard '{run.task}' and delete {run.branch}?"):
+                ui.say("These uncommitted changes will be moved to a git stash:", "yellow")
+                _list(ui, leftovers)
+            also = f", losing the {len(extra)} commit(s) listed above" if extra else ""
+            if not ui.confirm(f"Discard '{run.task}' and delete {run.branch}{also}?"):
                 ui.say("Kept. Nothing was changed.")
                 return
         if on_branch:
-            if not workspace.is_clean():
-                workspace.reset_changes()
-            workspace.checkout(run.base_branch)
-        if wiring.branch_exists(root, run.branch):
+            saved = _set_aside(workspace, run)
+            if saved:
+                ui.say(f"Uncommitted changes were set aside. Get them back with: git stash apply {saved}")
+            workspace.checkout(target)
+        if has_branch:
             workspace.delete_branch(run.branch)
         run.status = RunStatus.DISCARDED
         store.save(run)

@@ -11,16 +11,22 @@ The format the model is asked for:
 
 Small models get the details wrong, so parsing forgives layout mistakes. It never guesses where a
 file ends or which text to replace: those raise EditError, worded so the model can correct itself.
+Deleting is not forgiven at all: only a plain `DELETE: path` line outside <think> blocks counts.
 """
 
 from __future__ import annotations
 
+import ast
 import difflib
 import re
 import unicodedata
+import warnings
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
+
+from orchestrator.protect import is_protected
+from orchestrator.workspace.files import FileRules
 
 
 class EditError(Exception):
@@ -44,18 +50,34 @@ _DIVIDER = re.compile(r"^\s*={7}\s*$")
 _LOOSE_DIVIDER = re.compile(r"^\s*={5,9}\s*$")
 _END = re.compile(r"^\s*\**END[ _]?(?:OF[ _])?FILE\b[^\w]*$", re.IGNORECASE)
 _HEADER = re.compile(
-    r"^(?:\d+\.\s)?[\s#*>`-]*(?:(?:NEW|CREATE|UPDATE|EDIT|DELETE|REMOVE)[ _]FILE|FILE(?:[ _]?(?:NAME|PATH))?|EDIT|DELETE)"
+    r"^(?:\d+\.\s)?[\s#*>`-]*(?:(?:NEW|CREATE|UPDATE|EDIT)[ _]FILE|FILE(?:[ _]?(?:NAME|PATH))?|EDIT)"
     r"\**\s*:\s*(?P<path>.+?)\s*$",
     re.IGNORECASE,
 )
+_DELETE = re.compile(r"^DELETE:[ \t]*(?P<path>\S.*?)[ \t]*$")
 # Used where file content may be in the way: `file: x.yml` is also ordinary YAML.
 _STRICT_HEADER = re.compile(r"^(?:FILE|EDIT|DELETE): \S")
 _COMMENT = re.compile(r"^\s*(?:#|//|--|;|%|/\*|<!--)\s*(?P<body>.*?)\s*(?:\*/|-->)?\s*$")
+# Not when quoted, as in "I strip `<think>` tags".
+_THINK = re.compile(r"(?!(?<=[`'\"])</?think(?:ing)?>[`'\"])<(?P<end>/)?think(?:ing)?>", re.IGNORECASE)
+_THINK_END = re.compile(r"</think(?:ing)?>", re.IGNORECASE)
+_INTRO = re.compile(  # "Create a new file named `app.py`:" and "Here is the complete app.py:"
+    r"^\W*(?:(?:step\s*)?\d+[.:)]\s*)?\W*(?:(?:first|then|next|now|finally|second|third),?\s+)?(?:let's\s+)?"
+    r"(?:create|here(?:'s| is))\s+(?:(?:a|an|the|your|new|main|complete|full|updated|python|empty|simple|basic|file|"
+    r"script|module|named|called|code|contents?|of|for)\s+)*"
+    r"(?P<path>\S+?)(?:\s+(?:file|with the following (?:code|contents?)|with this (?:code|content)))*[*`]*:?[*`]*\s*$",
+    re.IGNORECASE,
+)
+_TITLE = re.compile(  # "1. **`app.py`** - Main application"
+    r"^\s*(?:#+|\d+[.)])\s+(?:\d+[.)]\s+)?(?:\*\*`|\*\*|`)(?P<path>[^\s*`]+)[`*]+\s*(?:[-\u2013\u2014:]\s.*)?$"
+)
+_PROSE = (".md", ".mdx", ".markdown", ".rst")  # files that often hold code blocks of their own
+# A line of ``` is never valid at the start of a line in these.
+_NEVER_FENCED = re.compile(r"(?:\.(?:json|ya?ml|css)|(?:^|/)requirements[\w-]*\.txt)$", re.IGNORECASE)
 _SHELL = {"bash", "sh", "shell", "console", "powershell", "bat", "cmd", "output"}
 
 
 def parse_edits(reply: str) -> list[Edit]:
-    reply = re.sub(r"\A\s*<think(?:ing)?>.*?</think(?:ing)?>", "", reply, flags=re.DOTALL | re.IGNORECASE)
     return _Parser(reply.replace("\r\n", "\n").replace("\r", "\n").split("\n")).parse()
 
 
@@ -84,6 +106,9 @@ class _Parser:
     def _next(self, i: int) -> int:
         """Handle what starts at line i and return the line to go on from."""
         line = self.lines[i]
+        tag = _THINK.search(line)
+        if tag:
+            return self._drop_thought(i, tag)
         if _SEARCH.match(line):
             return self._search_block(i)
         header = _header(line)
@@ -97,6 +122,31 @@ class _Parser:
             return self._fence(i, fence)
         self.path = _bare_path(line) or self.path
         return i + 1
+
+    def _drop_thought(self, i: int, tag: re.Match[str]) -> int:
+        """Blank out a <think> block. File contents never get here, so theirs are safe."""
+        if tag["end"]:
+            # Some chat templates swallow the opening tag, so all of the reply so far was a thought.
+            self.edits.clear()
+            self.path = self.awaiting = None
+            self.in_fence, self.unnamed = False, 0
+            self.lines[:i] = [""] * i
+            self.lines[i] = self.lines[i][tag.end() :]
+            return i
+        before, start = self.lines[i][: tag.start()], tag.end()
+        for n in range(i, len(self.lines)):
+            close = _THINK_END.search(self.lines[n], start)
+            if close:
+                after = self.lines[n][close.end() :]
+                self.lines[i:n] = [""] * (n - i)
+                self.lines[n] = after
+                break
+            start = 0
+        else:
+            self.lines[i:] = [""] * (len(self.lines) - i)
+        if before.strip():
+            self.lines.insert(i, before)
+        return i
 
     def _header(self, i: int, kind: str, path: str) -> int:
         self._check_awaiting()
@@ -129,10 +179,13 @@ class _Parser:
             self.path = path or _comment_path(between) or _bare_path(between) or self.path
             self.in_fence = True
             return search
-        if start < len(self.lines) and _header(self.lines[start]):
+        header = _header(self.lines[start]) if start < len(self.lines) else None
+        if header and header[0] == "file" and self._header_in_file(i, start, fence):
+            return self._file_block(i, header[1], skip_to=start + 1)
+        if header:
             self.in_fence = True  # the whole reply is wrapped in a fence
             return start
-        path = path or _bare_path(self._previous(i))
+        path = path or _bare_path(self._previous(i)) or _intro_path(self._previous(i))
         if path and (fence[3].lower() not in _SHELL or path.endswith((".sh", ".ps1", ".bat", ".cmd"))):
             return self._file_block(i, path)
         if fence[3].lower() not in _SHELL and start < len(self.lines):
@@ -142,13 +195,32 @@ class _Parser:
         self.unnamed += 1
         end = self._close(i, fence)[0]
         for n in range(i + 1, end):
-            if _STRICT_HEADER.match(self.lines[n]) or _SEARCH.match(self.lines[n]):
+            if _DELETE.match(self.lines[n]):
+                continue  # it may be the text of a document, and a wrong guess loses a file
+            if (
+                _STRICT_HEADER.match(self.lines[n])
+                or _SEARCH.match(self.lines[n])
+                or _THINK.search(self.lines[n])
+            ):
                 return n  # that was a stray fence, not a block
         return end + 1
 
+    def _header_in_file(self, i: int, start: int, fence: re.Match[str]) -> bool:
+        """Whether the fence at i holds just one file, whose FILE line was put inside it."""
+        body = self._skip_blank(start + 1)
+        close, closed = self._close(i, fence)
+        if (
+            not closed
+            or body >= close
+            or _FENCE.match(self.lines[body])
+            or self._search_after(body) is not None
+        ):
+            return False
+        return not any(_STRICT_HEADER.match(line) for line in self.lines[body:close])
+
     def _file_block(self, start: int, path: str, skip_to: int | None = None) -> int:
         opening = start if start < len(self.lines) and _FENCE.match(self.lines[start]) else None
-        if opening is None and not path.lower().endswith((".md", ".mdx", ".markdown", ".rst")):
+        if opening is None and not path.lower().endswith(_PROSE):
             opening = self._fence_after_intro(start)
         if opening is None:
             return self._unfenced_file(start, path)
@@ -169,13 +241,13 @@ class _Parser:
                     f"The block for {path} never ends, so the reply may have been cut off. Close it with "
                     "a ``` line and END FILE. If the file is long, use EDIT with SEARCH/REPLACE blocks."
                 )
-            if self._unclear_end(end, fence):
+            if self._unclear_end(end, fence, path) and not _is_whole(path, self.lines[first:end]):
                 raise EditError(
                     f"It is unclear where {path} ends, because there are more ``` lines after it. "
                     "Wrap the file in ```` (four backticks) and write END FILE after it."
                 )
             after = end + 1
-        self._add_file(path, self.lines[first:end])
+        self._add_file(path, _dedent(self.lines[first:end], fence[1]))
         return after
 
     def _unfenced_file(self, start: int, path: str) -> int:
@@ -187,6 +259,13 @@ class _Parser:
             raise EditError(
                 f"The content of {path} has no end. Put it between ``` lines and write END FILE after it."
             )
+        if end is None and self.lines[limit].startswith("DELETE"):
+            rest = (n for n in range(limit + 1, len(self.lines)) if _END.match(self.lines[n]))
+            if next(rest, None) is not None:
+                raise EditError(
+                    f"It is unclear whether the DELETE line belongs to {path}. "
+                    "Put the content between ``` lines and write END FILE after it."
+                )
         stop = limit if end is None else end
         body = self.lines[start:stop]
         while body and not body[-1].strip():
@@ -216,6 +295,8 @@ class _Parser:
         close, closed = self._close(opening, fence)
         if not closed:
             return marker, marker + 1
+        if marker < close and self._skip_blank(marker + 1) == close:
+            return marker, close + 1  # the marker was put inside the fence
         if any(_header(self.lines[n]) for n in range(close + 1, marker)):
             return None  # the marker belongs to a later file
         last = marker - 1
@@ -239,7 +320,7 @@ class _Parser:
                 return n, True
         return len(self.lines), False
 
-    def _unclear_end(self, close: int, fence: re.Match[str]) -> bool:
+    def _unclear_end(self, close: int, fence: re.Match[str], path: str) -> bool:
         """Fences that follow may belong to the file, unless they are complete ```lang blocks."""
         later = []
         for n in range(close + 1, len(self.lines)):
@@ -247,6 +328,9 @@ class _Parser:
                 break
             other = _FENCE.match(self.lines[n])
             if other and _same_level(other, fence):
+                named = _bare_path(self._previous(n)) or _intro_path(self._previous(n))
+                if named and not later and not path.lower().endswith(_PROSE):
+                    break  # the next file, whose name is a title and not a FILE line
                 later.append(other[3])
         if self.in_fence and later and not later[-1]:
             later.pop()  # closes the fence around the whole reply
@@ -303,6 +387,28 @@ class _Parser:
         return self.lines[i] if i >= 0 else ""
 
 
+def _is_whole(path: str, lines: list[str]) -> bool:
+    """Whether the content cannot have been cut off at a ``` line of its own."""
+    if _NEVER_FENCED.search(path):
+        return True
+    if not path.endswith(".py"):
+        return False
+    try:
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            ast.parse(_join(lines))
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        return False
+    return True
+
+
+def _dedent(lines: list[str], indent: str) -> list[str]:
+    """A block inside a numbered list is indented as a whole; that is not part of the file."""
+    if not all(line.startswith(indent) or not line.strip() for line in lines):
+        return lines
+    return [line[len(indent) :] for line in lines]
+
+
 def _join(lines: list[str]) -> str:
     return "".join(line + "\n" for line in lines)
 
@@ -316,13 +422,19 @@ def _closes(other: re.Match[str], fence: re.Match[str]) -> bool:
 
 
 def _header(line: str) -> tuple[str, str] | None:
+    delete = _DELETE.match(line)
+    if delete:
+        path = delete["path"]
+        return ("delete", path) if path == _clean_path(path) and _is_one_path(path) else None
     match = _HEADER.match(line)
     path = _clean_path(match["path"]) if match else None
-    if not match or not path or (" " in path and not _looks_like_path(path)):
+    if not match or not path or not _is_one_path(path):
         return None
-    word = line[: match.start("path")].upper()
-    kind = "delete" if "DELETE" in word or "REMOVE" in word else "edit" if "EDIT" in word else "file"
-    return kind, path
+    return "edit" if "EDIT" in line[: match.start("path")].upper() else "file", path
+
+
+def _is_one_path(path: str) -> bool:
+    return " " not in path or _looks_like_path(path)
 
 
 def _clean_path(text: str) -> str:
@@ -344,6 +456,12 @@ def _bare_path(line: str) -> str | None:
     path = _clean_path(re.sub(r"^\s*(?:#+|[-*>]|\d+\.)\s+", "", line))
     known = path in ("Makefile", "Dockerfile")
     return path if known or (" " not in path and _looks_like_path(path)) else None
+
+
+def _intro_path(line: str) -> str | None:
+    match = _INTRO.match(line) or _TITLE.match(line)
+    path = _clean_path(match["path"]) if match else ""
+    return path if _looks_like_path(path) or path in ("Makefile", "Dockerfile") else None
 
 
 def _comment_path(line: str) -> str | None:
@@ -368,13 +486,13 @@ def _info_path(info: str) -> str | None:
 
 # ---------------------------------------------------------------- paths
 
-_PROTECTED = {".git", ".orchestrator"}
-
 
 def resolve_path(repo: Path, raw: str) -> tuple[str, Path]:
-    """Return (relative path with forward slashes, real path), or raise if it is off limits."""
+    """Return (relative path with forward slashes, real path), or raise if it is off limits.
+
+    The errors go back to the model, so they never quote what is in a file."""
     text = raw.strip().replace("\\", "/")
-    if not text or any(unicodedata.category(c) == "Cc" for c in text):
+    if not text or any(unicodedata.category(c) in ("Cc", "Cs") for c in text):
         raise EditError(f"{raw!r} is not a valid path.")
     if text.startswith(("/", "~")) or ":" in text:
         raise EditError(f"{raw}: use a path relative to the repository root.")
@@ -390,17 +508,23 @@ def resolve_path(repo: Path, raw: str) -> tuple[str, Path]:
     except (ValueError, OSError, RuntimeError):
         raise EditError(f"{raw} leads outside the repository.") from None
     _check_parts(raw, list(inside.parts))  # a link may lead back into .git
+    refusal = FileRules(root).refusal(inside.as_posix(), real)
+    if refusal:
+        raise EditError(f"{raw}: {refusal}.")
     return "/".join(parts), real
 
 
 def _check_parts(raw: str, parts: list[str]) -> None:
-    for part in parts:
-        # Windows ignores trailing dots and spaces, and macOS ignores invisible characters.
-        name = "".join(c for c in part if unicodedata.category(c) != "Cf").rstrip(" .").lower()
+    # Windows ignores trailing dots and spaces, and macOS ignores invisible characters.
+    visible = ["".join(c for c in part if unicodedata.category(c) != "Cf") for part in parts]
+    for part, name in zip(parts, visible):
+        name = name.rstrip(" .").lower()
         if not name:
             raise EditError(f"{raw}: '..' is not allowed. Use a path inside the repository.")
-        if name in _PROTECTED or re.match(r"(?:git|orches)~\d", name):
+        if re.match(r"(?:git|orches)~\d", name):
             raise EditError(f"{raw}: files in {part} must not be changed.")
+    if is_protected("/".join(visible)):
+        raise EditError(f"{raw}: this file is protected. Leave it out of your answer.")
 
 
 # ---------------------------------------------------------------- applying

@@ -21,7 +21,9 @@ preflight -> plan -> user approves/edits -> new branch
 6. No hang: every subprocess and HTTP call has a timeout; killing a subprocess kills its children. Ctrl-C pauses; `resume` continues.
 7. Works on Windows: no shell-only tricks, UTF-8 everywhere with errors="replace", resolve executables with shutil.which, long prompts go through stdin, never argv.
 8. Errors shown to users are `OrchestratorError` with a plain `message` and an actionable `hint`. No tracebacks.
-9. The coder may only change files inside the repo, never `.git` or `.orchestrator`.
+9. The coder may only change files inside the repo, never `.git`, `.orchestrator`, our own settings, secret-looking files or existing ignored files (`protect.py`, `workspace/files.py`).
+10. Nothing from the repo is executed before the user approves the plan. A repo's settings file cannot choose providers or allow shell access.
+11. One active run per worktree, held by an OS lock. The run branch is checked before every attempt, commit and reset.
 
 ## Modules and owners (import only from `core.contracts` across modules, plus the constructors listed)
 | Module | Provides |
@@ -31,10 +33,10 @@ preflight -> plan -> user approves/edits -> new branch
 | `agents/planner.py` | `Planner(provider)`; `.plan(task, context)->list[Step]` |
 | `agents/reviewer.py` | `Reviewer(provider)`; `.review(run, step, diff, checks)->Review` |
 | `providers/` | `create_provider(role_cfg, config)->Provider`; Ollama and OpenAI-compatible over httpx |
-| `coders/` | `create_coder(config, provider_factory)->Coder`; `OpenCodeCoder`, `BuiltinCoder` |
+| `coders/` | `create_coder(config, repo, provider)->(Coder, fallback or None)`; `OpenCodeCoder`, `BuiltinCoder` |
 | `config.py` | `load_config(repo, overrides)->Config`, `write_default_config(path)` |
 | `workspace/git.py` | `GitWorkspace(repo)` implementing `Workspace` |
-| `workspace/checks.py` | `Checker(repo, config)` implementing `CheckRunner`; auto-detects test commands |
+| `workspace/checks.py` | `Checker(repo, commands, timeout)` implementing `CheckRunner`; auto-detects test commands |
 | `workspace/context.py` | `build_context(repo)->str`, short repo map for the planner |
 | `storage.py` | `JsonRunStore(repo)` implementing `RunStore`; `.orchestrator/runs/<id>.json` |
 | `process.py` | `run_process(argv or shell string, cwd, timeout, stdin, env)->ProcResult`; kills the whole tree |

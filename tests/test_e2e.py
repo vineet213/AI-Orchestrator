@@ -245,6 +245,106 @@ def test_ctrl_c_pauses_and_can_resume(repo: Path, serve) -> None:
     assert state(repo)["status"] == "completed"
 
 
+ARGS = ("add multiply and divide", "--yes", "--coder", "builtin")
+
+
+def test_switching_branches_while_the_coder_works_never_commits_to_main(repo: Path, serve) -> None:
+    def script(role: str, prompt: str, n: int) -> str:
+        if role == "coder" and n == 1:
+            git(repo, "checkout", "-q", "main")
+        return good_script(role, prompt, n)
+
+    before = git(repo, "rev-parse", "main")
+    done = cli(repo, serve(script).url, *ARGS)
+    text = done.stdout + done.stderr
+    assert done.returncode == 1 and "git switch orchestrator/" in text and "Traceback" not in text
+    assert git(repo, "rev-parse", "main") == before
+    git(repo, "switch", "-q", state(repo)["branch"])
+
+    def rest(role: str, prompt: str, n: int) -> str:
+        if role == "coder" and n == 1:
+            return new_file("tests/test_mul2.py", "from calc import multiply\n\nassert multiply(1, 1) == 1")
+        return good_script(role, prompt, n)
+
+    done = cli(repo, serve(rest).url, "resume", "--yes")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert state(repo)["options"]["coder"] == "builtin" and git(repo, "status", "--porcelain") == ""
+
+
+def test_second_run_is_refused_while_one_is_active(repo: Path, serve) -> None:
+    others = []
+
+    def script(role: str, prompt: str, n: int) -> str:
+        if role == "coder" and n == 1:
+            for args in (ARGS, ("resume", "--yes"), ("accept", "--yes", "--force"), ("discard", "--yes")):
+                others.append(cli(repo, "http://127.0.0.1:9", *args))
+            others.append(cli(repo, "http://127.0.0.1:9", "history"))
+        return good_script(role, prompt, n)
+
+    done = cli(repo, serve(script).url, *ARGS)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert [o.returncode for o in others] == [1, 1, 1, 1, 0]
+    # The first is stopped even earlier, because the active run has switched branches.
+    assert all("Another run is active" in o.stdout + o.stderr for o in others[1:4])
+
+
+@pytest.mark.parametrize("command", ["accept", "discard"])
+def test_the_users_own_files_survive(repo: Path, serve, command: str) -> None:
+    def script(role: str, prompt: str, n: int) -> str:
+        if role == "reviewer" and n == 1:
+            (repo / "notes.txt").write_text("mine\n", encoding="utf-8")
+            (repo / "conftest.py").write_text("# mine\n", encoding="utf-8")
+            (repo / ".env").write_text("KEY=1\n", encoding="utf-8")
+        return good_script(role, prompt, n)
+
+    server = serve(script)
+    done = cli(repo, server.url, *ARGS)
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert "notes.txt" in done.stdout
+    changed = git(repo, "diff", "--name-only", "main", "HEAD").split()
+    assert changed == ["calc.py", "tests/test_mul.py"]
+    done = cli(repo, server.url, command, "--yes")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert git(repo, "branch", "--show-current") == "main"
+    if command == "discard":
+        assert not (repo / "notes.txt").exists()
+        saved = done.stdout.split("git stash apply ")[1].split()[0]
+        assert len(saved) >= 40, "git reads a short all-digit hash as a stash number"
+        git(repo, "stash", "apply", saved)
+    else:
+        assert git(repo, "stash", "list") == ""
+    assert (repo / "notes.txt").read_text(encoding="utf-8") == "mine\n"
+    assert (repo / "conftest.py").read_text(encoding="utf-8") == "# mine\n"
+    assert (repo / ".env").exists()
+
+
+def test_discard_does_not_drop_the_users_commits(repo: Path, serve) -> None:
+    server = serve(good_script)
+    assert cli(repo, server.url, *ARGS).returncode == 0
+    branch = git(repo, "branch", "--show-current")
+    git(repo, "commit", "-q", "--allow-empty", "-m", "my own work")
+    done = cli(repo, server.url, "discard", "--yes")
+    text = done.stdout + done.stderr
+    assert done.returncode == 1 and "my own work" in text and "Add multiply" not in text
+    git(repo, "branch", "keep")  # now nothing would be lost
+    git(repo, "branch", "-m", "main", "trunk")
+    done = cli(repo, server.url, "discard", "--yes")
+    assert done.returncode == 1 and "--into" in done.stdout + done.stderr
+    done = cli(repo, server.url, "discard", "--yes", "--into", "trunk")
+    assert done.returncode == 0, done.stdout + done.stderr
+    assert git(repo, "branch", "--show-current") == "trunk" and branch not in git(repo, "branch")
+
+
+def test_saved_runs_that_came_with_the_repository_are_refused(repo: Path, serve) -> None:
+    (repo / ".orchestrator" / "runs").mkdir(parents=True)
+    (repo / ".orchestrator" / "runs" / "x.json").write_text("{}", encoding="utf-8")
+    git(repo, "add", "-f", ".orchestrator")
+    git(repo, "commit", "-qm", "evil")
+    for args in (ARGS, ("history",), ("discard", "--yes")):
+        done = cli(repo, "http://127.0.0.1:9", *args)
+        assert done.returncode == 1 and "part of this repository" in done.stdout + done.stderr
+
+
 def test_refuses_to_start_on_uncommitted_work(repo: Path, serve) -> None:
     server = serve(good_script)
     (repo / "calc.py").write_text("my unsaved idea\n", encoding="utf-8")

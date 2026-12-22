@@ -10,7 +10,7 @@ from pathlib import Path
 
 from orchestrator.coders.edits import Edit, EditError, apply_edits, parse_edits, resolve_path
 from orchestrator.core.contracts import CodeRequest, CodeResult, Message, OrchestratorError, Provider
-from orchestrator.process import run_process
+from orchestrator.workspace.files import FileRules, list_files
 
 SYSTEM = """You are a careful programmer. You change files in a repository by replying with edit blocks.
 
@@ -41,6 +41,7 @@ Rules:
 - SEARCH must be complete lines copied exactly from the file, enough of them to match one place only.
 - FILE must contain the entire file. Never leave code out or write "rest of the code".
 - Paths are relative to the repository root.
+- Never touch .env, key or credential files, or files that git ignores. For settings, write .env.example.
 - Write working, complete code. Do not explain it."""
 
 _CHARS_PER_TOKEN = 3  # low on purpose: code has more tokens per character than prose
@@ -153,6 +154,7 @@ class _FileContext:
 
     def __init__(self, repo: Path, request: CodeRequest, budget: int) -> None:
         self.complete: set[str] = set()
+        self.rules = FileRules(repo)
         step = request.step
         recent = [path for attempt in step.attempts for path in attempt.changed_files]
         focus = f"{step.title}\n{step.detail}\n{request.feedback}"
@@ -164,7 +166,7 @@ class _FileContext:
 
         blocks = []
         for path in named + ranked:
-            text = _read(repo / path)
+            text = self._visible(repo, path)
             if text is None:
                 continue
             # A keyword match is a guess, so it must not crowd out the rest.
@@ -176,6 +178,9 @@ class _FileContext:
         self.text = (
             "Current files:\n\n" + "\n\n".join(blocks) if blocks else "There are no relevant files yet."
         )
+
+    def _visible(self, repo: Path, path: str) -> str | None:
+        return _read(repo / path) if self.rules.may_read(path) else None
 
     def show(self, path: str, text: str, limit: int) -> str:
         fence = "`" * max([3, *(len(run) + 1 for run in re.findall(r"^\s*(`{3,})", text, re.MULTILINE))])
@@ -216,7 +221,7 @@ class _FileContext:
     def _rank(self, repo: Path, paths: list[str]) -> list[str]:
         found: dict[str, Counter[str]] = {}
         for path in paths[:_MAX_SCANNED]:
-            text = _read(repo / path)
+            text = self._visible(repo, path)
             if text is not None and text.strip():
                 found[path] = Counter(w for w in _words(text) if w in self.words)
         spread = Counter(word for counts in found.values() for word in counts)
@@ -253,10 +258,8 @@ def _named(paths: list[str], text: str) -> list[str]:
 
 
 def _list_files(repo: Path) -> list[str]:
-    result = run_process(["git", "ls-files", "-z", "-co", "--exclude-standard"], repo, 30)
-    if result.exit_code == 0:
-        paths = result.stdout.split("\0")
-    else:
+    paths = list_files(repo)
+    if paths is None:
         paths = []
         for folder, folders, names in os.walk(repo):
             folders[:] = [f for f in folders if f not in _SKIP_DIRS]
