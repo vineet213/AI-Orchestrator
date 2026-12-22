@@ -89,6 +89,7 @@ class Run:
     status: RunStatus = RunStatus.PLANNED
     steps: list[Step] = field(default_factory=list)
     baseline: list[CheckResult] = field(default_factory=list)
+    options: dict[str, Any] = field(default_factory=dict)  # command-line overrides, reused by resume
     created_at: str = field(default_factory=now)
     updated_at: str = field(default_factory=now)
 
@@ -224,8 +225,9 @@ class Workspace(Protocol):
     def diff(self, max_chars: int = 24000) -> str:
         """Uncommitted changes including new files, trimmed with a visible marker."""
 
-    def commit(self, message: str) -> str:
-        """Commit everything not ignored, skipping the repo's hooks. Return the hash."""
+    def commit(self, message: str, paths: list[str] | None = None) -> str:
+        """Commit `paths` (or everything not ignored), skipping the repo's hooks. Never commits
+        files that look like secrets. Raise unless on an orchestrator/* branch. Return the hash."""
 
     def reset_changes(self) -> None:
         """Drop uncommitted changes and new non-ignored files. Only ever called on a
