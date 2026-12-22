@@ -1,5 +1,7 @@
 # AI-Orchestrator
 
+[![View as a city](https://vineet213.github.io/Repocity/badge.svg)](https://vineet213.github.io/Repocity/#/vineet213/AI-Orchestrator)
+
 Describe a change. A local model plans it, writes it, and has to prove it works before anything is committed.
 
 <img src="./docs/demo.svg" width="100%" alt="Terminal recording: the model writes a bug, the tests catch it, it fixes the bug, and each step is committed.">
